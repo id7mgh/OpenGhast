@@ -18,7 +18,7 @@ use std::time::Instant;
 
 const LOOK_NAMES: [&str; 4] = ["Fastframe", "Studio", "Shadcn", "Signal"];
 const HEADER_HEIGHT: f32 = 52.0;
-const TAB_ANIM_SECS: f32 = 0.22;
+const TAB_ANIM_SECS: f32 = 0.24;
 
 #[derive(Debug)]
 enum WorkerMsg {
@@ -2351,7 +2351,7 @@ impl eframe::App for AppWindow {
                         ctx.request_repaint();
                     }
                     let ease = 1.0 - (1.0 - raw).powi(3);
-                    ((1.0 - ease) * 18.0, ease.clamp(0.05, 1.0))
+                    ((1.0 - ease) * 24.0, ease.clamp(0.04, 1.0))
                 };
                 if slide_y > 0.05 {
                     ui.add_space(slide_y);

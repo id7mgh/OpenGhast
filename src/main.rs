@@ -135,7 +135,7 @@ fn main() {
         // Ask any running tray-minimized instance to restore tweaks and exit cleanly first.
         let slot = Slot::new("org.openghast.OpenGhast");
         if matches!(slot.claim("quit", |_| None), Claim::Running(_)) {
-            std::thread::sleep(std::time::Duration::from_millis(700));
+            std::thread::sleep(std::time::Duration::from_millis(500));
         }
         let _ = install::uninstall_from_pc(&state_dir);
         return;
@@ -149,30 +149,70 @@ fn main() {
     let remote_quit_flag = Arc::new(AtomicBool::new(false));
     let is_screenshot = screenshot_path.is_some();
 
-    // Single-instance guard via fastframe-instance (skip in screenshot capture mode)
+    // Single-instance guard via fastframe-instance (skip in screenshot capture mode).
+    // Include our executable fingerprint in the handshake so launching a DIFFERENT / NEWER
+    // downloaded OpenGhast.exe takes over from an older tray instance instead of opening the old UI!
+    let my_fp = install::current_exe_fingerprint();
     let _instance_guard = if !is_screenshot {
-        let mut slot = Slot::new("org.openghast.OpenGhast");
-        if let Some(scope) = DIRS.portable().instance_scope() {
-            slot = slot.scoped(&scope);
-        }
-        let show_cb = Arc::clone(&show_flag);
-        let quit_cb = Arc::clone(&remote_quit_flag);
-        let waker_cb = waker.clone();
-        match slot.claim("show", move |req| {
-            if req == "show" {
-                show_cb.store(true, Ordering::SeqCst);
-                waker_cb.wake();
-                Some("ok".to_owned())
-            } else if req == "quit" {
-                quit_cb.store(true, Ordering::SeqCst);
-                waker_cb.wake();
-                Some("quitting".to_owned())
-            } else {
-                None
+        let make_slot = || {
+            let mut slot = Slot::new("org.openghast.OpenGhast");
+            if let Some(scope) = DIRS.portable().instance_scope() {
+                slot = slot.scoped(&scope);
             }
-        }) {
+            slot
+        };
+        let hello_msg = format!("show|{my_fp}");
+        let try_claim = |req_msg: &str| {
+            let show_cb = Arc::clone(&show_flag);
+            let quit_cb = Arc::clone(&remote_quit_flag);
+            let waker_cb = waker.clone();
+            let own_fp = my_fp.clone();
+            make_slot().claim(req_msg, move |req| {
+                if req == "quit" {
+                    quit_cb.store(true, Ordering::SeqCst);
+                    waker_cb.wake();
+                    Some("quitting".to_owned())
+                } else if let Some(other_fp) = req.strip_prefix("show|") {
+                    if other_fp == own_fp {
+                        show_cb.store(true, Ordering::SeqCst);
+                        waker_cb.wake();
+                        Some("same".to_owned())
+                    } else {
+                        // A newer or different OpenGhast.exe wants to take over; exit cleanly.
+                        quit_cb.store(true, Ordering::SeqCst);
+                        waker_cb.wake();
+                        Some("replaced".to_owned())
+                    }
+                } else if req == "show" {
+                    show_cb.store(true, Ordering::SeqCst);
+                    waker_cb.wake();
+                    Some("same".to_owned())
+                } else {
+                    None
+                }
+            })
+        };
+
+        match try_claim(&hello_msg) {
             Claim::First(guard) => Some(guard),
-            Claim::Running(_) | Claim::Declined | Claim::Unanswered | _ => return,
+            Claim::Running(reply) if reply == "same" => return,
+            Claim::Running(_) | Claim::Declined | Claim::Unanswered | _ => {
+                // Another (older or different) OpenGhast.exe was running in the tray.
+                // Give it a brief moment to exit cleanly if it understood our handshake;
+                // if it is an older build that ignored it, close the stale instance and take over.
+                std::thread::sleep(std::time::Duration::from_millis(300));
+                match try_claim(&hello_msg) {
+                    Claim::First(guard) => Some(guard),
+                    _ => {
+                        install::stop_other_instances();
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        match try_claim(&hello_msg) {
+                            Claim::First(guard) => Some(guard),
+                            _ => None,
+                        }
+                    }
+                }
+            }
         }
     } else {
         None

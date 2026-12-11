@@ -148,6 +148,56 @@ pub fn query_launch_at_startup() -> bool {
     )
 }
 
+/// Terminates any OTHER running `OpenGhast.exe` process (never self) so a newly downloaded
+/// version can take over cleanly and Install / Uninstall never hits a file-in-use error.
+pub fn stop_other_instances() {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
+    };
+
+    let self_pid = std::process::id();
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+        return;
+    }
+
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            let pid = entry.th32ProcessID;
+            if pid != self_pid && pid != 0 {
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
+                if name.eq_ignore_ascii_case("OpenGhast.exe") {
+                    let h = unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, pid) };
+                    if !h.is_null() {
+                        unsafe {
+                            TerminateProcess(h, 0);
+                            WaitForSingleObject(h, 1500);
+                            CloseHandle(h);
+                        }
+                    }
+                }
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+    unsafe { CloseHandle(snap) };
+}
+
 /// Installs OpenGhast to `%LOCALAPPDATA%\Programs\OpenGhast\OpenGhast.exe`,
 /// creates Start Menu & Desktop shortcuts, and registers Add/Remove Programs uninstaller.
 pub fn install_to_pc() -> Result<PathBuf, String> {
@@ -160,7 +210,24 @@ pub fn install_to_pc() -> Result<PathBuf, String> {
         .to_string_lossy()
         .eq_ignore_ascii_case(&dst.to_string_lossy())
     {
-        fs::copy(&src, &dst).map_err(|e| format!("Failed copying OpenGhast.exe: {e}"))?;
+        // Close any older installed instance sitting in the tray so copying cannot fail with OS error 32.
+        stop_other_instances();
+        let mut last_err = None;
+        for _ in 0..5 {
+            match fs::copy(&src, &dst) {
+                Ok(_) => {
+                    last_err = None;
+                    break;
+                }
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+        }
+        if let Some(e) = last_err {
+            return Err(format!("Failed copying OpenGhast.exe: {e}"));
+        }
     }
 
     // Create Start Menu & Desktop shortcuts cleanly via native Windows Script Host (no PowerShell).
@@ -196,6 +263,7 @@ pub fn install_to_pc() -> Result<PathBuf, String> {
 
 /// Rolls back network changes, removes startup task, shortcuts, uninstall entry, and installed exe.
 pub fn uninstall_from_pc(state_dir: &Path) -> Result<(), String> {
+    stop_other_instances();
     let _ = engine::stop_and_restore(state_dir, false);
     let _ = set_launch_at_startup(false);
 
