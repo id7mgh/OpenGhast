@@ -1,9 +1,6 @@
 /target
 /dist
-/website/node_modules
-/website/dist
 **/*.rs.bk
 *.pdb
 openghast-portable.txt
 openghast-data/
-
