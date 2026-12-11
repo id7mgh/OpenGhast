@@ -1,0 +1,260 @@
+use crate::config::APP_VERSION;
+use crate::engine;
+use serde::Deserialize;
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use winreg::RegKey;
+use winreg::enums::*;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const STARTUP_TASK_NAME: &str = "OpenGhastStartup";
+const UNINSTALL_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenGhast";
+const PORTABLE_MARKER: &str = "openghast-portable.txt";
+const GITHUB_RELEASES_API: &str =
+    "https://api.github.com/repos/id7mgh/OpenGhast/releases/latest";
+
+fn run_hidden(program: &str, args: &[&str]) -> i32 {
+    Command::new(program)
+        .args(args)
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()
+        .and_then(|o| o.status.code())
+        .unwrap_or(-1)
+}
+
+pub fn default_install_dir() -> Option<PathBuf> {
+    let local = std::env::var_os("LOCALAPPDATA")?;
+    Some(PathBuf::from(local).join("Programs").join("OpenGhast"))
+}
+
+pub fn installed_exe_path() -> Option<PathBuf> {
+    Some(default_install_dir()?.join("OpenGhast.exe"))
+}
+
+pub fn is_running_installed() -> bool {
+    let Ok(cur) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(inst) = installed_exe_path() else {
+        return false;
+    };
+    cur.to_string_lossy()
+        .eq_ignore_ascii_case(&inst.to_string_lossy())
+}
+
+/// Writes `openghast-portable.txt` next to the current executable so `fastframe-dirs`
+/// keeps all config, presets, and rollback snapshots beside `OpenGhast.exe`.
+pub fn enable_portable_here() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot resolve executable path: {e}"))?;
+    let dir = exe
+        .parent()
+        .ok_or_else(|| "Executable has no parent directory".to_owned())?;
+    let marker = dir.join(PORTABLE_MARKER);
+    fs::write(
+        &marker,
+        "OpenGhast portable mode marker. Delete this file to switch back to per-user AppData.\r\n",
+    )
+    .map_err(|e| format!("Cannot write portable marker: {e}"))?;
+    Ok(marker)
+}
+
+/// Syncs Windows startup cleanly using an elevated Scheduled Task (so Admin tweaks apply
+/// silently at login without a UAC prompt) plus cleans up any legacy Run key entry.
+pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate exe: {e}"))?;
+    let exe_str = exe.to_string_lossy();
+
+    // Clean any HKCU Run key first to avoid duplicate launches.
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(run_key) = hkcu.open_subkey_with_flags(
+        r"Software\Microsoft\Windows\CurrentVersion\Run",
+        KEY_SET_VALUE,
+    ) {
+        let _ = run_key.delete_value("OpenGhast");
+    }
+
+    if enabled {
+        let tr = format!("\"{exe_str}\" --start-hidden");
+        let rc = run_hidden(
+            "schtasks",
+            &[
+                "/create",
+                "/tn",
+                STARTUP_TASK_NAME,
+                "/tr",
+                &tr,
+                "/sc",
+                "onlogon",
+                "/rl",
+                "highest",
+                "/f",
+            ],
+        );
+        if rc != 0 {
+            // Fallback to fastframe-autostart HKCU Run key if Task Scheduler is restricted.
+            let auto = fastframe_autostart::Autostart::new("org.openghast.OpenGhast", "OpenGhast");
+            auto.set(Some(fastframe_autostart::Start::Hidden))
+                .map_err(|e| format!("Could not enable startup: {e}"))?;
+        }
+    } else {
+        let _ = run_hidden("schtasks", &["/delete", "/tn", STARTUP_TASK_NAME, "/f"]);
+        let auto = fastframe_autostart::Autostart::new("org.openghast.OpenGhast", "OpenGhast");
+        let _ = auto.set(None);
+    }
+    Ok(())
+}
+
+pub fn query_launch_at_startup() -> bool {
+    let rc = run_hidden("schtasks", &["/query", "/tn", STARTUP_TASK_NAME]);
+    if rc == 0 {
+        return true;
+    }
+    let auto = fastframe_autostart::Autostart::new("org.openghast.OpenGhast", "OpenGhast");
+    !matches!(
+        auto.state(),
+        fastframe_autostart::State::Off | fastframe_autostart::State::Unsupported
+    )
+}
+
+/// Installs OpenGhast to `%LOCALAPPDATA%\Programs\OpenGhast\OpenGhast.exe`,
+/// creates Start Menu & Desktop shortcuts, and registers Add/Remove Programs uninstaller.
+pub fn install_to_pc() -> Result<PathBuf, String> {
+    let src = std::env::current_exe().map_err(|e| format!("Cannot resolve exe: {e}"))?;
+    let dir = default_install_dir().ok_or_else(|| "LOCALAPPDATA unavailable".to_owned())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create install dir: {e}"))?;
+    let dst = dir.join("OpenGhast.exe");
+
+    if !src
+        .to_string_lossy()
+        .eq_ignore_ascii_case(&dst.to_string_lossy())
+    {
+        fs::copy(&src, &dst).map_err(|e| format!("Failed copying OpenGhast.exe: {e}"))?;
+    }
+
+    // Create Start Menu & Desktop shortcuts cleanly via native Windows Script Host (no PowerShell).
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let start_menu = PathBuf::from(appdata)
+            .join(r"Microsoft\Windows\Start Menu\Programs\OpenGhast.lnk");
+        let _ = create_shortcut_vbs(&start_menu, &dst, &dir);
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let desktop = PathBuf::from(profile).join(r"Desktop\OpenGhast.lnk");
+        let _ = create_shortcut_vbs(&desktop, &dst, &dir);
+    }
+
+    // Register Windows Settings -> Apps / Add or Remove Programs entry
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let (key, _) = hkcu
+        .create_subkey(UNINSTALL_KEY)
+        .map_err(|e| format!("Cannot write uninstall entry: {e}"))?;
+    let dst_str = dst.to_string_lossy().into_owned();
+    let dir_str = dir.to_string_lossy().into_owned();
+    let uninst_cmd = format!("\"{dst_str}\" --uninstall");
+    let _ = key.set_value("DisplayName", &"OpenGhast");
+    let _ = key.set_value("DisplayVersion", &APP_VERSION);
+    let _ = key.set_value("Publisher", &"OpenGhast");
+    let _ = key.set_value("DisplayIcon", &format!("{dst_str},0"));
+    let _ = key.set_value("InstallLocation", &dir_str);
+    let _ = key.set_value("UninstallString", &uninst_cmd);
+    let _ = key.set_value("NoModify", &1u32);
+    let _ = key.set_value("NoRepair", &1u32);
+
+    Ok(dst)
+}
+
+/// Rolls back network changes, removes startup task, shortcuts, uninstall entry, and installed exe.
+pub fn uninstall_from_pc(state_dir: &Path) -> Result<(), String> {
+    let _ = engine::stop_and_restore(state_dir, false);
+    let _ = set_launch_at_startup(false);
+
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        let _ = fs::remove_file(
+            PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\OpenGhast.lnk"),
+        );
+    }
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let _ = fs::remove_file(PathBuf::from(profile).join(r"Desktop\OpenGhast.lnk"));
+    }
+
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    let _ = hkcu.delete_subkey_all(UNINSTALL_KEY);
+
+    if let Some(dir) = default_install_dir() {
+        let dir_str = dir.to_string_lossy().into_owned();
+        // Schedule self-cleanup after exit if running from the install dir.
+        let cmd = format!("timeout /t 2 /nobreak >nul & rmdir /s /q \"{dir_str}\"");
+        let _ = Command::new("cmd.exe")
+            .args(["/d", "/c", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    }
+    Ok(())
+}
+
+fn create_shortcut_vbs(lnk: &Path, target: &Path, workdir: &Path) -> std::io::Result<()> {
+    let tmp = std::env::temp_dir().join(format!("og_lnk_{}.vbs", std::process::id()));
+    let esc = |p: &Path| p.to_string_lossy().replace('"', "\"\"");
+    let script = format!(
+        "Set sh = CreateObject(\"WScript.Shell\")\r\n\
+         Set sc = sh.CreateShortcut(\"{}\")\r\n\
+         sc.TargetPath = \"{}\"\r\n\
+         sc.WorkingDirectory = \"{}\"\r\n\
+         sc.IconLocation = \"{},0\"\r\n\
+         sc.Save\r\n",
+        esc(lnk),
+        esc(target),
+        esc(workdir),
+        esc(target)
+    );
+    fs::write(&tmp, script)?;
+    let _ = run_hidden("wscript.exe", &["//B", "//Nologo", &tmp.to_string_lossy()]);
+    let _ = fs::remove_file(&tmp);
+    Ok(())
+}
+
+#[derive(Debug, Clone)]
+pub struct UpdateCheckResult {
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+}
+
+#[derive(Deserialize)]
+struct GitHubRelease {
+    tag_name: String,
+    html_url: String,
+}
+
+pub fn check_github_update() -> Result<UpdateCheckResult, String> {
+    let mut resp = ureq::get(GITHUB_RELEASES_API)
+        .header("User-Agent", &format!("OpenGhast/{APP_VERSION}"))
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| format!("Could not reach GitHub: {e}"))?;
+    let rel: GitHubRelease = resp
+        .body_mut()
+        .read_json()
+        .map_err(|e| format!("Invalid GitHub response: {e}"))?;
+    let latest = rel.tag_name.trim_start_matches(['v', 'V']).to_owned();
+    let avail = version_newer(&latest, APP_VERSION);
+    Ok(UpdateCheckResult {
+        latest_version: latest,
+        update_available: avail,
+        release_url: rel.html_url,
+    })
+}
+
+fn version_newer(remote: &str, local: &str) -> bool {
+    let parse = |s: &str| -> (u32, u32, u32) {
+        let mut it = s.split('.').map(|p| p.parse::<u32>().unwrap_or(0));
+        (
+            it.next().unwrap_or(0),
+            it.next().unwrap_or(0),
+            it.next().unwrap_or(0),
+        )
+    };
+    parse(remote) > parse(local)
+}

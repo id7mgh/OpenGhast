@@ -1,0 +1,1087 @@
+use crate::config::{NetworkSettings, normalize_congestion, normalize_conn_type, tuning_to_netsh};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::Command;
+use winreg::RegKey;
+use winreg::enums::*;
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+const NIC_CLASS_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Class\{4d36e972-e325-11ce-bfc1-08002be10318}";
+const TCPIP_PARAMS_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters";
+const TCPIP_IFACES_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Services\Tcpip\Parameters\Interfaces";
+const MM_PROFILE_SUBKEY: &str =
+    r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\Multimedia\SystemProfile";
+const PSCHED_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\Psched";
+const TCPIP_QOS_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\QoS";
+const QOS_POLICY_ROOT: &str = r"SOFTWARE\Policies\Microsoft\Windows\QoS";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NicInfo {
+    pub guid: String,
+    pub friendly_name: String,
+    pub description: String,
+    pub if_index: u32,
+    pub mtu: u32,
+    pub link_speed_bps: u64,
+    pub is_virtual: bool,
+    pub class_subkey: Option<String>,
+    pub eee_supported: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RegSnapKind {
+    Dword(u32),
+    String(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RegSnapEntry {
+    pub subkey: String,
+    pub name: String,
+    pub existed: bool,
+    pub value: Option<RegSnapKind>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetshSnapshot {
+    pub autotuning: Option<String>,
+    pub rss: Option<String>,
+    pub timestamps: Option<String>,
+    pub rsc: Option<String>,
+    pub ecn: Option<String>,
+    pub nonsack: Option<String>,
+    pub dca: Option<String>,
+    pub initialrto: Option<String>,
+    pub heuristics: Option<String>,
+    pub taskoffload: Option<String>,
+    pub congestion: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackSnapshot {
+    pub schema_version: u32,
+    pub nic_guid: Option<String>,
+    pub nic_name: Option<String>,
+    pub original_mtu: Option<u32>,
+    pub registry: Vec<RegSnapEntry>,
+    pub netsh: NetshSnapshot,
+    pub qos_policies_created: Vec<String>,
+    pub adapter_restart_needed: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ApplyOutcome {
+    pub discovered_mtu: Option<u32>,
+    pub adapter_restarted: bool,
+    pub notes: Vec<String>,
+}
+
+/// Runs a Windows CLI binary (`netsh.exe`) silently with zero console window or PowerShell spawn.
+fn run_hidden(program: &str, args: &[&str]) -> (i32, String) {
+    let mut cmd = Command::new(program);
+    cmd.args(args).creation_flags(CREATE_NO_WINDOW);
+    match cmd.output() {
+        Ok(out) => {
+            let code = out.status.code().unwrap_or(-1);
+            let text = String::from_utf8_lossy(&out.stdout).into_owned();
+            (code, text)
+        }
+        Err(_) => (-1, String::new()),
+    }
+}
+
+/// Checks if the current process has Administrator elevation (attempting write-access test on HKLM).
+pub fn is_elevated() -> bool {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    hklm.open_subkey_with_flags(TCPIP_PARAMS_SUBKEY, KEY_READ | KEY_SET_VALUE)
+        .is_ok()
+}
+
+/// Detects the primary active IPv4 network adapter using native Win32 IP Helper APIs.
+pub fn discover_primary_nic() -> Option<NicInfo> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GAA_FLAG_INCLUDE_GATEWAYS, GetAdaptersAddresses, GetBestInterface,
+        IF_TYPE_SOFTWARE_LOOPBACK, IP_ADAPTER_ADDRESSES_LH,
+    };
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+
+    // Ask Windows which interface routes to 1.1.1.1 (0x01010101 in network byte order).
+    let mut best_if: u32 = 0;
+    let best_ok = unsafe { GetBestInterface(0x0101_0101u32, &mut best_if) } == ERROR_SUCCESS;
+
+    let flags = GAA_FLAG_INCLUDE_GATEWAYS;
+    let mut buf_len: u32 = 32 * 1024;
+    let mut buf = vec![0u8; buf_len as usize];
+
+    for _ in 0..3 {
+        let rc = unsafe {
+            GetAdaptersAddresses(
+                AF_INET as u32,
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut buf_len,
+            )
+        };
+        if rc == ERROR_BUFFER_OVERFLOW {
+            buf.resize(buf_len as usize, 0);
+            continue;
+        }
+        if rc != ERROR_SUCCESS {
+            return None;
+        }
+        break;
+    }
+
+    let mut candidates: Vec<(i32, NicInfo)> = Vec::new();
+    let mut ptr = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+
+    while !ptr.is_null() {
+        let adapter = unsafe { &*ptr };
+        ptr = adapter.Next;
+
+        // IfOperStatusUp == 1
+        if adapter.OperStatus != 1 || adapter.IfType == IF_TYPE_SOFTWARE_LOOPBACK {
+            continue;
+        }
+        let if_index = unsafe { adapter.Anonymous1.Anonymous.IfIndex };
+        let guid = cstr_to_string(adapter.AdapterName);
+        let friendly = pwstr_to_string(adapter.FriendlyName);
+        let desc = pwstr_to_string(adapter.Description);
+        let desc_low = desc.to_ascii_lowercase();
+        let friendly_low = friendly.to_ascii_lowercase();
+
+        let is_virtual = [
+            "virtual",
+            "vmware",
+            "vbox",
+            "hyper-v",
+            "tap-",
+            "tun",
+            "wintun",
+            "wireguard",
+            "tailscale",
+            "zerotier",
+            "loopback",
+            "vpn",
+            "bluetooth",
+            "pseudo",
+        ]
+        .iter()
+        .any(|k| desc_low.contains(k) || friendly_low.contains(k));
+
+        let has_gw = !adapter.FirstGatewayAddress.is_null();
+        let mut score = 0i32;
+        if best_ok && if_index == best_if {
+            score += 100;
+        }
+        if has_gw {
+            score += 40;
+        }
+        if !is_virtual {
+            score += 30;
+        }
+        if adapter.TransmitLinkSpeed > 0 && adapter.TransmitLinkSpeed < u64::MAX {
+            score += 10;
+        }
+
+        let (class_subkey, eee_supported) = find_nic_class_subkey(&guid);
+        let speed = if adapter.TransmitLinkSpeed > 0 && adapter.TransmitLinkSpeed < u64::MAX {
+            adapter.TransmitLinkSpeed
+        } else {
+            1_000_000_000
+        };
+
+        candidates.push((
+            score,
+            NicInfo {
+                guid,
+                friendly_name: friendly,
+                description: desc,
+                if_index,
+                mtu: adapter.Mtu,
+                link_speed_bps: speed,
+                is_virtual,
+                class_subkey,
+                eee_supported,
+            },
+        ));
+    }
+
+    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.into_iter().next().map(|(_, nic)| nic)
+}
+
+fn cstr_to_string(ptr: *const u8) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    unsafe { std::ffi::CStr::from_ptr(ptr as *const i8) }
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn pwstr_to_string(ptr: *const u16) -> String {
+    if ptr.is_null() {
+        return String::new();
+    }
+    let mut len = 0usize;
+    unsafe {
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        String::from_utf16_lossy(std::slice::from_raw_parts(ptr, len))
+    }
+}
+
+fn find_nic_class_subkey(guid: &str) -> (Option<String>, bool) {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(root) = hklm.open_subkey(NIC_CLASS_SUBKEY) else {
+        return (None, false);
+    };
+    for sub in root.enum_keys().flatten() {
+        if sub.len() != 4 || !sub.chars().all(|c| c.is_ascii_digit()) {
+            continue;
+        }
+        let full = format!(r"{NIC_CLASS_SUBKEY}\{sub}");
+        let Ok(k) = hklm.open_subkey(&full) else {
+            continue;
+        };
+        let Ok(net_cfg): Result<String, _> = k.get_value("NetCfgInstanceId") else {
+            continue;
+        };
+        if net_cfg.eq_ignore_ascii_case(guid) {
+            let eee_ok = k.open_subkey(r"Ndi\Params\*EEE").is_ok();
+            return (Some(full), eee_ok);
+        }
+    }
+    (None, false)
+}
+
+/// Pure Win32 ICMP Path MTU Discovery (`IcmpCreateFile` + `IcmpSendEcho` with DF bit set).
+/// Returns optimal full IPv4 MTU in `576..=1500`.
+pub fn discover_max_path_mtu() -> Option<u32> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        ICMP_ECHO_REPLY, IP_OPTION_INFORMATION, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
+    };
+
+    const IP_FLAG_DF: u8 = 0x02;
+    const IP_SUCCESS: u32 = 0;
+
+    let handle = unsafe { IcmpCreateFile() };
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+
+    // Probe targets in network byte order: 1.1.1.1, 8.8.8.8, 9.9.9.9
+    let targets: [u32; 3] = [
+        u32::from_ne_bytes([1, 1, 1, 1]),
+        u32::from_ne_bytes([8, 8, 8, 8]),
+        u32::from_ne_bytes([9, 9, 9, 9]),
+    ];
+
+    let ping_df = |dest: u32, payload_len: usize, df: bool| -> bool {
+        let payload = vec![0x61u8; payload_len];
+        let mut reply_buf = vec![0u8; std::mem::size_of::<ICMP_ECHO_REPLY>() + payload_len + 64];
+        let opts = IP_OPTION_INFORMATION {
+            Ttl: 64,
+            Tos: 0,
+            Flags: if df { IP_FLAG_DF } else { 0 },
+            OptionsSize: 0,
+            OptionsData: std::ptr::null_mut(),
+        };
+        let n = unsafe {
+            IcmpSendEcho(
+                handle,
+                dest,
+                payload.as_ptr() as *const _,
+                payload.len() as u16,
+                &opts,
+                reply_buf.as_mut_ptr() as *mut _,
+                reply_buf.len() as u32,
+                800,
+            )
+        };
+        if n == 0 {
+            return false;
+        }
+        let reply = unsafe { &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY) };
+        reply.Status == IP_SUCCESS
+    };
+
+    let target = targets.into_iter().find(|&ip| ping_df(ip, 32, false));
+    let Some(dest) = target else {
+        unsafe { IcmpCloseHandle(handle) };
+        return None;
+    };
+
+    // Fast path: full Ethernet 1500 MTU (1472 payload + 28 IP/ICMP headers).
+    if ping_df(dest, 1472, true) {
+        unsafe { IcmpCloseHandle(handle) };
+        return Some(1500);
+    }
+
+    let mut low = 548usize; // 576 - 28
+    let mut high = 1471usize;
+    let mut best = 548usize;
+    while low <= high {
+        let mid = (low + high) / 2;
+        if ping_df(dest, mid, true) {
+            best = mid;
+            low = mid + 1;
+        } else {
+            if mid == 0 {
+                break;
+            }
+            high = mid - 1;
+        }
+    }
+
+    unsafe { IcmpCloseHandle(handle) };
+    Some(((best + 28) as u32).clamp(576, 1500))
+}
+
+/// Checks if applying `settings` will require restarting the primary network adapter.
+pub fn will_require_adapter_restart(settings: &NetworkSettings) -> bool {
+    let Some(nic) = discover_primary_nic() else {
+        return false;
+    };
+    if nic.is_virtual {
+        return false;
+    }
+    if !settings.network_power_saving && nic.class_subkey.is_some() {
+        return true;
+    }
+    if settings.mtu >= 576 && settings.mtu != nic.mtu {
+        return true;
+    }
+    false
+}
+
+fn read_reg_snap(subkey: &str, name: &str) -> RegSnapEntry {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let Ok(key) = hklm.open_subkey(subkey) else {
+        return RegSnapEntry {
+            subkey: subkey.to_owned(),
+            name: name.to_owned(),
+            existed: false,
+            value: None,
+        };
+    };
+    match key.get_raw_value(name) {
+        Ok(raw) => {
+            let val = match raw.vtype {
+                REG_DWORD if raw.bytes.len() >= 4 => Some(RegSnapKind::Dword(u32::from_le_bytes([
+                    raw.bytes[0],
+                    raw.bytes[1],
+                    raw.bytes[2],
+                    raw.bytes[3],
+                ]))),
+                REG_SZ | REG_EXPAND_SZ => key.get_value::<String, _>(name).ok().map(RegSnapKind::String),
+                _ => None,
+            };
+            RegSnapEntry {
+                subkey: subkey.to_owned(),
+                name: name.to_owned(),
+                existed: true,
+                value: val,
+            }
+        }
+        Err(_) => RegSnapEntry {
+            subkey: subkey.to_owned(),
+            name: name.to_owned(),
+            existed: false,
+            value: None,
+        },
+    }
+}
+
+fn write_reg_dword(subkey: &str, name: &str, val: u32) -> Result<(), String> {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let (key, _) = hklm
+        .create_subkey(subkey)
+        .map_err(|e| format!("Registry open failed ({subkey}): {e}"))?;
+    key.set_value(name, &val)
+        .map_err(|e| format!("Registry write failed ({subkey}\\{name}): {e}"))
+}
+
+fn write_reg_sz(subkey: &str, name: &str, val: &str) -> Result<(), String> {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let (key, _) = hklm
+        .create_subkey(subkey)
+        .map_err(|e| format!("Registry open failed ({subkey}): {e}"))?;
+    key.set_value(name, &val)
+        .map_err(|e| format!("Registry write failed ({subkey}\\{name}): {e}"))
+}
+
+fn restore_reg_snap(entry: &RegSnapEntry) {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    if !entry.existed {
+        if let Ok(key) = hklm.open_subkey_with_flags(&entry.subkey, KEY_SET_VALUE) {
+            let _ = key.delete_value(&entry.name);
+        }
+        return;
+    }
+    if let Some(val) = &entry.value {
+        if let Ok((key, _)) = hklm.create_subkey(&entry.subkey) {
+            match val {
+                RegSnapKind::Dword(d) => {
+                    let _ = key.set_value(&entry.name, d);
+                }
+                RegSnapKind::String(s) => {
+                    let _ = key.set_value(&entry.name, s);
+                }
+            }
+        }
+    }
+}
+
+pub fn capture_netsh_snapshot() -> NetshSnapshot {
+    let mut snap = NetshSnapshot::default();
+
+    let (_, global_out) = run_hidden("netsh", &["int", "tcp", "show", "global"]);
+    for line in global_out.lines() {
+        let Some((k, v)) = line.split_once(':') else {
+            continue;
+        };
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim().to_ascii_lowercase();
+        if key.contains("auto-tuning") || key.contains("autotuning") {
+            snap.autotuning = Some(normalize_netsh_token(&val, "normal"));
+        } else if key.contains("receive-side scaling") || key == "rss" {
+            snap.rss = Some(normalize_enabled_disabled(&val, "enabled"));
+        } else if key.contains("timestamps") {
+            snap.timestamps = Some(normalize_enabled_disabled(&val, "disabled"));
+        } else if key.contains("coalescing") || key == "rsc" {
+            snap.rsc = Some(normalize_enabled_disabled(&val, "enabled"));
+        } else if key.contains("ecn") {
+            snap.ecn = Some(normalize_enabled_disabled(&val, "disabled"));
+        } else if key.contains("non sack") {
+            snap.nonsack = Some(normalize_enabled_disabled(&val, "disabled"));
+        } else if key.contains("direct cache access") || key.contains("(dca)") {
+            snap.dca = Some(normalize_enabled_disabled(&val, "disabled"));
+        } else if key.contains("initial rto") {
+            if let Ok(n) = val.parse::<u32>() {
+                snap.initialrto = Some(n.to_string());
+            }
+        }
+    }
+
+    let (_, heur_out) = run_hidden("netsh", &["int", "tcp", "show", "heuristics"]);
+    for line in heur_out.lines() {
+        if let Some((_, v)) = line.split_once(':') {
+            let val = v.trim().to_ascii_lowercase();
+            if val.contains("disabled") || val.contains("enabled") {
+                snap.heuristics = Some(normalize_enabled_disabled(&val, "enabled"));
+                break;
+            }
+        }
+    }
+
+    let (_, ip_out) = run_hidden("netsh", &["int", "ip", "show", "global"]);
+    for line in ip_out.lines() {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.to_ascii_lowercase().contains("task offload") {
+                snap.taskoffload = Some(normalize_enabled_disabled(&v.trim().to_ascii_lowercase(), "enabled"));
+                break;
+            }
+        }
+    }
+
+    for tpl in ["internet", "datacenter", "compat"] {
+        let arg = format!("template={tpl}");
+        let (_, supp_out) = run_hidden("netsh", &["int", "tcp", "show", "supplemental", &arg]);
+        for line in supp_out.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.to_ascii_lowercase().contains("congestion") {
+                    let prov = normalize_congestion(v.trim());
+                    snap.congestion.insert(tpl.to_owned(), prov.to_owned());
+                    break;
+                }
+            }
+        }
+    }
+
+    snap
+}
+
+fn normalize_enabled_disabled(v: &str, fallback: &str) -> String {
+    if v.contains("disabled") || v == "off" || v == "false" {
+        "disabled".to_owned()
+    } else if v.contains("enabled") || v == "on" || v == "true" {
+        "enabled".to_owned()
+    } else {
+        fallback.to_owned()
+    }
+}
+
+fn normalize_netsh_token(v: &str, fallback: &str) -> String {
+    let clean = v.replace(' ', "");
+    match clean.as_str() {
+        "disabled" | "highlyrestricted" | "restricted" | "normal" | "experimental" => clean,
+        _ => fallback.to_owned(),
+    }
+}
+
+fn capture_baseline(nic: Option<&NicInfo>) -> RollbackSnapshot {
+    let mut reg_entries = Vec::new();
+
+    for name in [
+        "Tcp1323Opts",
+        "SackOpts",
+        "MaxUserPort",
+        "TcpTimedWaitDelay",
+        "EnablePMTUDiscovery",
+        "EnablePMTUBHDetect",
+        "EnableICMPRedirect",
+        "KeepAliveTime",
+        "KeepAliveInterval",
+        "DefaultTTL",
+        "GlobalMaxTcpWindowSize",
+        "TcpWindowSize",
+        "TcpMaxConnectRetransmissions",
+    ] {
+        reg_entries.push(read_reg_snap(TCPIP_PARAMS_SUBKEY, name));
+    }
+
+    for name in ["NetworkThrottlingIndex", "SystemResponsiveness"] {
+        reg_entries.push(read_reg_snap(MM_PROFILE_SUBKEY, name));
+    }
+    reg_entries.push(read_reg_snap(PSCHED_SUBKEY, "NonBestEffortLimit"));
+    reg_entries.push(read_reg_snap(TCPIP_QOS_SUBKEY, "Do not use NLA"));
+
+    if let Some(nic) = nic {
+        let iface_key = format!(r"{TCPIP_IFACES_SUBKEY}\{}", nic.guid);
+        for name in ["TcpAckFrequency", "TcpDelAckTicks", "TCPNoDelay", "MTU"] {
+            reg_entries.push(read_reg_snap(&iface_key, name));
+        }
+        if let Some(class_key) = &nic.class_subkey {
+            for name in [
+                "*EEE",
+                "*GreenEthernet",
+                "*PowerSavingMode",
+                "*GigabitLite",
+                "EnableGreenEthernet",
+                "MIMOPowerSaveMode",
+                "PowerSavingMode",
+            ] {
+                reg_entries.push(read_reg_snap(class_key, name));
+            }
+        }
+    }
+
+    RollbackSnapshot {
+        schema_version: 2,
+        nic_guid: nic.map(|n| n.guid.clone()),
+        nic_name: nic.map(|n| n.friendly_name.clone()),
+        original_mtu: nic.map(|n| n.mtu),
+        registry: reg_entries,
+        netsh: capture_netsh_snapshot(),
+        qos_policies_created: Vec::new(),
+        adapter_restart_needed: false,
+    }
+}
+
+fn snapshot_path(state_dir: &Path) -> std::path::PathBuf {
+    state_dir.join("rollback_snapshot.json")
+}
+
+/// Applies authentic Ghast 1:1 network optimizations in pure Rust.
+pub fn apply_optimizations(
+    state_dir: &Path,
+    settings: &NetworkSettings,
+    allow_adapter_restart: bool,
+) -> Result<ApplyOutcome, String> {
+    if !is_elevated() {
+        return Err("Administrator privileges are required to apply network settings.".to_owned());
+    }
+    fs::create_dir_all(state_dir).map_err(|e| format!("Cannot create state dir: {e}"))?;
+
+    let nic = discover_primary_nic();
+    let snap_file = snapshot_path(state_dir);
+
+    // Capture baseline only once before first run so repeated Restarts never overwrite the true Windows original!
+    let mut snapshot = if snap_file.is_file() {
+        fs::read_to_string(&snap_file)
+            .ok()
+            .and_then(|s| serde_json::from_str::<RollbackSnapshot>(&s).ok())
+            .unwrap_or_else(|| capture_baseline(nic.as_ref()))
+    } else {
+        let base = capture_baseline(nic.as_ref());
+        let json = serde_json::to_string_pretty(&base)
+            .map_err(|e| format!("Snapshot serialize error: {e}"))?;
+        fs::write(&snap_file, json).map_err(|e| format!("Snapshot write error: {e}"))?;
+        base
+    };
+
+    let mut applied = 0usize;
+    let mut notes = Vec::new();
+    let mut needs_restart = false;
+
+    // 1. Netsh TCP Global & Heuristics
+    let tuning = tuning_to_netsh(&settings.tuning);
+    let ecn = if settings.is_connection_stable { "enabled" } else { "disabled" };
+    let rsc = if settings.is_connection_stable { "enabled" } else { "disabled" };
+    let rto = if settings.is_connection_stable { "2000" } else { "3000" };
+
+    let tuning_arg = format!("autotuninglevel={tuning}");
+    let ecn_arg = format!("ecncapability={ecn}");
+    let rsc_arg = format!("rsc={rsc}");
+    let rto_arg = format!("initialrto={rto}");
+
+    for args in [
+        vec!["int", "tcp", "set", "global", &tuning_arg],
+        vec!["int", "tcp", "set", "global", &ecn_arg],
+        vec!["int", "tcp", "set", "global", "timestamps=disabled"],
+        vec!["int", "tcp", "set", "global", "rss=enabled"],
+        vec!["int", "tcp", "set", "global", &rsc_arg],
+        vec!["int", "tcp", "set", "global", "nonsackrttresiliency=disabled"],
+        vec!["int", "tcp", "set", "global", "dca=enabled"],
+        vec!["int", "tcp", "set", "global", "chimney=disabled"],
+        vec!["int", "tcp", "set", "global", &rto_arg],
+        vec!["int", "tcp", "set", "heuristics", "disabled"],
+        vec!["interface", "isatap", "set", "state=disabled"],
+        vec!["int", "ip", "set", "global", "taskoffload=enabled"],
+        vec!["int", "tcp", "set", "supplemental", "template=custom", "icw=10"],
+    ] {
+        let (rc, _) = run_hidden("netsh", &args);
+        if rc == 0 {
+            applied += 1;
+        }
+    }
+
+    // 2. Congestion Provider (with CUBIC fallback if build rejects CTCP/BBR2)
+    let req_cong = normalize_congestion(&settings.congestion_provider);
+    let mut internet_ok = true;
+    for tpl in ["internet", "datacenter", "compat"] {
+        let t_arg = format!("template={tpl}");
+        let c_arg = format!("congestionprovider={req_cong}");
+        let (rc, _) = run_hidden("netsh", &["int", "tcp", "set", "supplemental", &t_arg, &c_arg]);
+        if rc == 0 {
+            applied += 1;
+        } else if tpl == "internet" && req_cong != "default" {
+            internet_ok = false;
+        }
+    }
+    if !internet_ok {
+        notes.push(format!(
+            "{} is not supported on this Windows build; fell back to CUBIC.",
+            req_cong.to_uppercase()
+        ));
+        for tpl in ["internet", "datacenter", "compat"] {
+            let t_arg = format!("template={tpl}");
+            let _ = run_hidden(
+                "netsh",
+                &["int", "tcp", "set", "supplemental", &t_arg, "congestionprovider=cubic"],
+            );
+        }
+    }
+
+    // 3. Global TCP/IP Stack & Connection Profile Registry
+    let conn = normalize_conn_type(&settings.connection_type);
+    let (win_size, max_retrans): (u32, u32) = match conn {
+        "adsl" => (65535, 3),
+        "vdsl" => (131072, 3),
+        _ => (262144, 2),
+    };
+    for (k, v) in [
+        ("Tcp1323Opts", 1u32),
+        ("SackOpts", 1),
+        ("MaxUserPort", 65534),
+        ("TcpTimedWaitDelay", 30),
+        ("EnablePMTUDiscovery", 1),
+        ("EnablePMTUBHDetect", 0),
+        ("EnableICMPRedirect", 1),
+        ("KeepAliveTime", 300_000),
+        ("KeepAliveInterval", 1000),
+        ("GlobalMaxTcpWindowSize", win_size),
+        ("TcpWindowSize", win_size),
+        ("TcpMaxConnectRetransmissions", max_retrans),
+    ] {
+        write_reg_dword(TCPIP_PARAMS_SUBKEY, k, v)?;
+        applied += 1;
+    }
+
+    if !settings.competitive_mode {
+        write_reg_dword(TCPIP_PARAMS_SUBKEY, "DefaultTTL", 64)?;
+        applied += 1;
+    }
+
+    // 4. Multimedia Network Priority & QoS Policy (pure registry)
+    write_reg_dword(MM_PROFILE_SUBKEY, "NetworkThrottlingIndex", 0xFFFF_FFFF)?;
+    let sys_resp = ((settings.network_priority as f32) * 0.2).round() as u32;
+    write_reg_dword(MM_PROFILE_SUBKEY, "SystemResponsiveness", sys_resp.min(20))?;
+    write_reg_dword(PSCHED_SUBKEY, "NonBestEffortLimit", 0)?;
+    write_reg_sz(TCPIP_QOS_SUBKEY, "Do not use NLA", "1")?;
+    applied += 4;
+
+    let created_qos = apply_minecraft_qos_policies(settings, nic.as_ref());
+    snapshot.qos_policies_created = created_qos;
+    applied += snapshot.qos_policies_created.len();
+
+    // 5. Per-NIC Interface Tweaks (Smart Packets, Latency, Packets Delay, Path MTU)
+    let mut discovered_mtu = None;
+    let target_mtu = if settings.mtu == 0 {
+        let d = discover_max_path_mtu();
+        discovered_mtu = d;
+        d
+    } else {
+        Some(settings.mtu.clamp(576, 1500))
+    };
+
+    if let Some(nic) = &nic {
+        let iface_key = format!(r"{TCPIP_IFACES_SUBKEY}\{}", nic.guid);
+        let ack_freq = if settings.smart_packets {
+            if settings.latency <= 10 {
+                1
+            } else if settings.latency <= 80 {
+                2
+            } else if settings.latency <= 170 {
+                3
+            } else {
+                4
+            }
+        } else {
+            2
+        };
+        let nodelay = if settings.smart_packets { 1u32 } else { 0u32 };
+        write_reg_dword(&iface_key, "TcpAckFrequency", ack_freq)?;
+        write_reg_dword(&iface_key, "TcpDelAckTicks", settings.packets_delay.min(6))?;
+        write_reg_dword(&iface_key, "TCPNoDelay", nodelay)?;
+        applied += 3;
+
+        if let Some(mtu) = target_mtu {
+            if mtu >= 576 && mtu <= 1500 {
+                write_reg_dword(&iface_key, "MTU", mtu)?;
+                let mtu_arg = format!("mtu={mtu}");
+                let _ = run_hidden(
+                    "netsh",
+                    &[
+                        "int",
+                        "ipv4",
+                        "set",
+                        "subinterface",
+                        &nic.friendly_name,
+                        &mtu_arg,
+                        "store=persistent",
+                    ],
+                );
+                if mtu != nic.mtu {
+                    needs_restart = true;
+                }
+                applied += 1;
+            }
+        }
+
+        // 6. NIC Power Saving (*EEE / GreenEthernet) when disabled
+        if !settings.network_power_saving {
+            if let Some(class_key) = &nic.class_subkey {
+                if nic.eee_supported {
+                    let _ = write_reg_sz(class_key, "*EEE", "0");
+                    needs_restart = true;
+                    applied += 1;
+                }
+                for key_name in [
+                    "*GreenEthernet",
+                    "*PowerSavingMode",
+                    "*GigabitLite",
+                    "EnableGreenEthernet",
+                    "MIMOPowerSaveMode",
+                    "PowerSavingMode",
+                ] {
+                    let cur = read_reg_snap(class_key, key_name);
+                    if cur.existed {
+                        match cur.value {
+                            Some(RegSnapKind::Dword(_)) => {
+                                let _ = write_reg_dword(class_key, key_name, 0);
+                            }
+                            _ => {
+                                let _ = write_reg_sz(class_key, key_name, "0");
+                            }
+                        }
+                        needs_restart = true;
+                        applied += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 7. Priority Mode (native Win32 process priority for running Minecraft)
+    if settings.ghast_priority_mode {
+        set_minecraft_process_priority(true);
+        applied += 1;
+    }
+
+    snapshot.adapter_restart_needed = needs_restart;
+    if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+        let _ = fs::write(&snap_file, json);
+    }
+
+    let mut adapter_restarted = false;
+    if needs_restart && allow_adapter_restart {
+        if let Some(nic) = &nic {
+            if !nic.is_virtual && restart_adapter_native(&nic.friendly_name) {
+                adapter_restarted = true;
+            }
+        }
+    }
+
+    let _ = applied;
+    Ok(ApplyOutcome {
+        discovered_mtu,
+        adapter_restarted,
+        notes,
+    })
+}
+
+/// Restores every captured baseline value cleanly and removes QoS policies & process boosts.
+pub fn stop_and_restore(state_dir: &Path, allow_adapter_restart: bool) -> Result<usize, String> {
+    if !is_elevated() {
+        return Err("Administrator privileges are required to restore settings.".to_owned());
+    }
+    let snap_file = snapshot_path(state_dir);
+    let mut restored = 0usize;
+
+    let mut nic_to_restart: Option<String> = None;
+
+    if snap_file.is_file() {
+        if let Ok(raw) = fs::read_to_string(&snap_file) {
+            if let Ok(snap) = serde_json::from_str::<RollbackSnapshot>(&raw) {
+                for entry in &snap.registry {
+                    restore_reg_snap(entry);
+                    restored += 1;
+                }
+                restore_netsh(&snap.netsh);
+                restored += 8;
+
+                if let (Some(name), Some(orig_mtu)) = (&snap.nic_name, snap.original_mtu) {
+                    if orig_mtu >= 576 {
+                        let mtu_arg = format!("mtu={orig_mtu}");
+                        let _ = run_hidden(
+                            "netsh",
+                            &[
+                                "int",
+                                "ipv4",
+                                "set",
+                                "subinterface",
+                                name,
+                                &mtu_arg,
+                                "store=persistent",
+                            ],
+                        );
+                    }
+                    if snap.adapter_restart_needed {
+                        nic_to_restart = Some(name.clone());
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_file(&snap_file);
+    } else {
+        // Fallback: restore clean Windows TCP/IP defaults
+        restore_windows_defaults_netsh();
+        let _ = write_reg_dword(MM_PROFILE_SUBKEY, "NetworkThrottlingIndex", 10);
+        let _ = write_reg_dword(MM_PROFILE_SUBKEY, "SystemResponsiveness", 20);
+        restored += 10;
+    }
+
+    remove_minecraft_qos_policies();
+    set_minecraft_process_priority(false);
+    restored += 2;
+
+    if allow_adapter_restart {
+        if let Some(name) = nic_to_restart {
+            let _ = restart_adapter_native(&name);
+        }
+    }
+
+    Ok(restored)
+}
+
+fn restore_netsh(ns: &NetshSnapshot) {
+    if let Some(v) = &ns.autotuning {
+        let a = format!("autotuninglevel={v}");
+        let _ = run_hidden("netsh", &["int", "tcp", "set", "global", &a]);
+    }
+    if let Some(v) = &ns.ecn {
+        let a = format!("ecncapability={v}");
+        let _ = run_hidden("netsh", &["int", "tcp", "set", "global", &a]);
+    }
+    if let Some(v) = &ns.timestamps {
+        let a = format!("timestamps={v}");
+        let _ = run_hidden("netsh", &["int", "tcp", "set", "global", &a]);
+    }
+    if let Some(v) = &ns.rss {
+        let a = format!("rss={v}");
+        let _ = run_hidden("netsh", &["int", "tcp", "set", "global", &a]);
+    }
+    if let Some(v) = &ns.rsc {
+        let a = format!("rsc={v}");
+        let _ = run_hidden("netsh", &["int", "tcp", "set", "global", &a]);
+    }
+    if let Some(v) = &ns.nonsack {
+        let a = format!("nonsackrttresiliency={v}");
+        let _ = run_hidden("netsh", &["int", "tcp", "set", "global", &a]);
+    }
+    if let Some(v) = &ns.dca {
+        let a = format!("dca={v}");
+        let _ = run_hidden("netsh", &["int", "tcp", "set", "global", &a]);
+    }
+    if let Some(v) = &ns.initialrto {
+        let a = format!("initialrto={v}");
+        let _ = run_hidden("netsh", &["int", "tcp", "set", "global", &a]);
+    }
+    if let Some(v) = &ns.heuristics {
+        let _ = run_hidden("netsh", &["int", "tcp", "set", "heuristics", v]);
+    }
+    if let Some(v) = &ns.taskoffload {
+        let a = format!("taskoffload={v}");
+        let _ = run_hidden("netsh", &["int", "ip", "set", "global", &a]);
+    }
+    for (tpl, prov) in &ns.congestion {
+        let t = format!("template={tpl}");
+        let c = format!("congestionprovider={prov}");
+        let _ = run_hidden("netsh", &["int", "tcp", "set", "supplemental", &t, &c]);
+    }
+}
+
+fn restore_windows_defaults_netsh() {
+    for args in [
+        vec!["int", "tcp", "set", "global", "autotuninglevel=normal"],
+        vec!["int", "tcp", "set", "global", "ecncapability=disabled"],
+        vec!["int", "tcp", "set", "global", "timestamps=disabled"],
+        vec!["int", "tcp", "set", "global", "rss=enabled"],
+        vec!["int", "tcp", "set", "global", "rsc=enabled"],
+        vec!["int", "tcp", "set", "global", "nonsackrttresiliency=disabled"],
+        vec!["int", "tcp", "set", "global", "initialrto=3000"],
+        vec!["int", "tcp", "set", "heuristics", "enabled"],
+        vec!["int", "ip", "set", "global", "taskoffload=enabled"],
+        vec!["int", "tcp", "set", "supplemental", "template=internet", "congestionprovider=default"],
+        vec!["int", "tcp", "set", "supplemental", "template=datacenter", "congestionprovider=default"],
+        vec!["int", "tcp", "set", "supplemental", "template=compat", "congestionprovider=default"],
+    ] {
+        let _ = run_hidden("netsh", &args);
+    }
+}
+
+fn apply_minecraft_qos_policies(settings: &NetworkSettings, nic: Option<&NicInfo>) -> Vec<String> {
+    remove_minecraft_qos_policies();
+    let throttle_bytes_per_sec = if settings.responsiveness < 100 {
+        let link_bps = nic.map(|n| n.link_speed_bps).unwrap_or(1_000_000_000);
+        let target_bps = (link_bps / 100).saturating_mul(settings.responsiveness as u64);
+        let bytes_per_sec = (target_bps / 8).max(65_536);
+        bytes_per_sec.to_string()
+    } else {
+        "-1".to_owned()
+    };
+
+    let policies = [
+        ("OpenGhast-Minecraft-Java", "javaw.exe"),
+        ("OpenGhast-Minecraft", "minecraft.exe"),
+    ];
+    let mut created = Vec::new();
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for (name, app_exe) in policies {
+        let sub = format!(r"{QOS_POLICY_ROOT}\{name}");
+        if let Ok((key, _)) = hklm.create_subkey(&sub) {
+            let _ = key.set_value("Version", &"1.0");
+            let _ = key.set_value("Application Name", &app_exe);
+            let _ = key.set_value("Protocol", &"*");
+            let _ = key.set_value("Local Port", &"*");
+            let _ = key.set_value("Local IP", &"*");
+            let _ = key.set_value("Local IP Prefix Length", &"*");
+            let _ = key.set_value("Remote Port", &"25565");
+            let _ = key.set_value("Remote IP", &"*");
+            let _ = key.set_value("Remote IP Prefix Length", &"*");
+            let _ = key.set_value("DSCP Value", &"63");
+            let _ = key.set_value("Throttle Rate", &throttle_bytes_per_sec);
+            created.push(name.to_owned());
+        }
+    }
+    created
+}
+
+fn remove_minecraft_qos_policies() {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for name in [
+        "OpenGhast-Minecraft-Java",
+        "OpenGhast-Minecraft",
+        "MinecraftQoS-Java",
+        "MinecraftQoS-Bedrock",
+    ] {
+        let sub = format!(r"{QOS_POLICY_ROOT}\{name}");
+        let _ = hklm.delete_subkey_all(&sub);
+    }
+}
+
+fn set_minecraft_process_priority(boost: bool) {
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows_sys::Win32::System::Threading::{
+        HIGH_PRIORITY_CLASS, NORMAL_PRIORITY_CLASS, OpenProcess, PROCESS_SET_INFORMATION,
+        SetPriorityClass,
+    };
+
+    let targets = ["javaw.exe", "java.exe", "minecraft.exe", "minecraft.windows.exe"];
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap.is_null() || snap == INVALID_HANDLE_VALUE {
+        return;
+    }
+
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) } != 0;
+    while ok {
+        let len = entry
+            .szExeFile
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(entry.szExeFile.len());
+        let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+        if targets.iter().any(|&t| t == name) {
+            let hproc = unsafe { OpenProcess(PROCESS_SET_INFORMATION, 0, entry.th32ProcessID) };
+            if !hproc.is_null() {
+                let class = if boost {
+                    HIGH_PRIORITY_CLASS
+                } else {
+                    NORMAL_PRIORITY_CLASS
+                };
+                unsafe {
+                    SetPriorityClass(hproc, class);
+                    CloseHandle(hproc);
+                }
+            }
+        }
+        ok = unsafe { Process32NextW(snap, &mut entry) } != 0;
+    }
+    unsafe { CloseHandle(snap) };
+}
+
+fn restart_adapter_native(friendly_name: &str) -> bool {
+    let name_arg = format!("name={friendly_name}");
+    let (rc1, _) = run_hidden(
+        "netsh",
+        &["interface", "set", "interface", &name_arg, "admin=disable"],
+    );
+    if rc1 != 0 {
+        return false;
+    }
+    std::thread::sleep(std::time::Duration::from_millis(700));
+    let (rc2, _) = run_hidden(
+        "netsh",
+        &["interface", "set", "interface", &name_arg, "admin=enable"],
+    );
+    std::thread::sleep(std::time::Duration::from_millis(900));
+    rc2 == 0
+}

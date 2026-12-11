@@ -1,0 +1,50 @@
+[package]
+name = "openghast"
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Open-source, 100% Rust low-latency Windows network optimizer built with fastframe"
+license = "MIT"
+
+[[bin]]
+name = "OpenGhast"
+path = "src/main.rs"
+
+[dependencies]
+egui = { version = "0.38.0", default-features = false, features = ["default_fonts"] }
+eframe = { version = "0.38.0", default-features = false, features = ["glow", "accesskit"] }
+fastframe-ui = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-fonts = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-text = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-tray = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-shell = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-instance = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-dirs = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+fastframe-autostart = { git = "https://github.com/crmne/fastframe", tag = "v0.20.0" }
+
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+rfd = "0.15"
+ureq = { version = "3", features = ["json"] }
+winreg = "0.55"
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_Networking_WinSock",
+    "Win32_Security_Cryptography",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_System_SystemInformation",
+    "Win32_UI_Shell",
+] }
+
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
