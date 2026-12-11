@@ -11,7 +11,6 @@ use crate::ui::{AppWindow, OpenGhastApp};
 use fastframe_dirs::{App as DirApp, Mode};
 use fastframe_instance::{Claim, Slot};
 use fastframe_shell::{Shell, Waker};
-use fastframe_tray::{Config as TrayConfig, MenuItem, Tray};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -118,57 +117,45 @@ fn main() {
         return;
     }
 
+    fastframe_titlebar::init();
+    fastframe_titlebar::set_enabled(true);
+
     let waker = Waker::default();
     let show_flag = Arc::new(AtomicBool::new(false));
+    let is_screenshot = screenshot_path.is_some();
 
-    // Single-instance guard via fastframe-instance
-    let mut slot = Slot::new("org.openghast.OpenGhast");
-    if let Some(scope) = DIRS.portable().instance_scope() {
-        slot = slot.scoped(&scope);
-    }
-    let show_cb = Arc::clone(&show_flag);
-    let waker_cb = waker.clone();
-    let _instance_guard = match slot.claim("show", move |req| {
-        if req == "show" {
-            show_cb.store(true, Ordering::SeqCst);
-            waker_cb.wake();
-            Some("ok".to_owned())
-        } else {
-            None
+    // Single-instance guard via fastframe-instance (skip in screenshot capture mode)
+    let _instance_guard = if !is_screenshot {
+        let mut slot = Slot::new("org.openghast.OpenGhast");
+        if let Some(scope) = DIRS.portable().instance_scope() {
+            slot = slot.scoped(&scope);
         }
-    }) {
-        Claim::First(guard) => guard,
-        Claim::Running(_) | Claim::Declined | Claim::Unanswered | _ => return,
+        let show_cb = Arc::clone(&show_flag);
+        let waker_cb = waker.clone();
+        match slot.claim("show", move |req| {
+            if req == "show" {
+                show_cb.store(true, Ordering::SeqCst);
+                waker_cb.wake();
+                Some("ok".to_owned())
+            } else {
+                None
+            }
+        }) {
+            Claim::First(guard) => Some(guard),
+            Claim::Running(_) | Claim::Declined | Claim::Unanswered | _ => return,
+        }
+    } else {
+        None
     };
-
-    // Native Windows tray icon via fastframe-tray
-    let waker_tray = waker.clone();
-    let tray = Tray::spawn(
-        TrayConfig {
-            id: "openghast",
-            title: "OpenGhast".to_owned(),
-            icon: icons::tray_icon_rgba,
-            template_icon: None,
-            themed_icon: false,
-            menu: vec![
-                MenuItem::action("show", "Show OpenGhast"),
-                MenuItem::Separator,
-                MenuItem::action("toggle", "Run"),
-                MenuItem::Separator,
-                MenuItem::action("quit", "Stop & Quit"),
-            ],
-        },
-        move || waker_tray.wake(),
-    );
 
     let mut app = OpenGhastApp::new(
         config_dir,
         state_dir,
         is_portable,
-        tray,
         waker.clone(),
         show_flag,
         start_hidden,
+        is_screenshot,
     );
     if let Some(path) = screenshot_path {
         app.set_screenshot_target(path, initial_tab.as_deref());
@@ -179,8 +166,9 @@ fn main() {
         let options = eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_title("OpenGhast")
-                .with_inner_size([820.0, 620.0])
-                .with_min_inner_size([700.0, 540.0])
+                .with_decorations(!fastframe_titlebar::enabled())
+                .with_inner_size([820.0, 600.0])
+                .with_min_inner_size([700.0, 520.0])
                 .with_icon(icons::viewport_icon()),
             ..Default::default()
         };
@@ -194,6 +182,7 @@ fn main() {
                 cc.egui_ctx.set_fonts(fonts);
                 cc.egui_ctx
                     .all_styles_mut(|style| rendering.apply_to_visuals(&mut style.visuals));
+                icons::install_svg_icons(&cc.egui_ctx);
                 let mut held = lease.take(&cc.egui_ctx);
                 held.apply_appearance(&cc.egui_ctx);
                 Ok(Box::new(AppWindow(held)))
@@ -215,19 +204,79 @@ mod tests {
         let rc = run_self_test(&tmp);
         assert_eq!(rc, 0, "run_self_test should succeed");
 
-        // Verify Ghast JSON array & single-object preset import
         let defs = presets::default_presets();
         let arr_path = tmp.join("ghast_arr.json");
         presets::export_presets_to_file(&arr_path, &defs).unwrap();
         let imported = presets::import_presets_from_file(&arr_path).unwrap();
         assert_eq!(imported.len(), 3);
-        assert_eq!(imported[0].name, "Responsive (Fastest)");
+        assert_eq!(imported[0].name, "Low Latency");
 
         let single_path = tmp.join("ghast_one.json");
         std::fs::write(&single_path, serde_json::to_string(&defs[1]).unwrap()).unwrap();
         let imported_one = presets::import_presets_from_file(&single_path).unwrap();
         assert_eq!(imported_one.len(), 1);
         assert_eq!(imported_one[0].config.latency, 128);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn import_preset_for_hab_json() {
+        let tmp = std::env::temp_dir().join("openghast_hab_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let hab_json = r#"[
+  {
+    "id": 1796376351988,
+    "name": "Preset for Hab",
+    "config": {
+      "smartPackets": true,
+      "latency": 1,
+      "responsiveness": 1,
+      "tuning": "highly restricted",
+      "isConnectionStable": true,
+      "competitiveMode": true,
+      "connectionType": "fiber",
+      "packetsDelay": 0,
+      "networkPriority": 0,
+      "congestionProvider": "cubic",
+      "ghastPriorityMode": true,
+      "networkPowerSaving": true,
+      "mtu": 0
+    }
+  }
+]"#;
+        let p = tmp.join("preset_for_hab.json");
+        std::fs::write(&p, hab_json).unwrap();
+        let imported = presets::import_presets_from_file(&p).expect("preset_for_hab must import");
+        assert_eq!(imported.len(), 1);
+        let item = &imported[0];
+        assert_eq!(item.name, "Preset for Hab");
+        assert!(item.config.smart_packets);
+        assert_eq!(item.config.latency, 1);
+        assert_eq!(item.config.responsiveness, 1);
+        assert_eq!(item.config.tuning, "highly restricted");
+        assert!(item.config.is_connection_stable);
+        assert!(item.config.competitive_mode);
+        assert_eq!(item.config.connection_type, "fiber");
+        assert_eq!(item.config.packets_delay, 0);
+        assert_eq!(item.config.network_priority, 0);
+        assert_eq!(item.config.congestion_provider, "cubic");
+        assert!(item.config.ghast_priority_mode);
+        assert!(item.config.network_power_saving);
+        assert_eq!(item.config.mtu, 0);
+
+        // Also test direct user file path if present on disk
+        let real_path = std::path::Path::new(r"d:\Users\Administrator\Downloads\preset_for_hab.json");
+        if real_path.is_file() {
+            let real_imp = presets::import_presets_from_file(real_path)
+                .expect("real preset_for_hab.json must import cleanly");
+            assert_eq!(real_imp.len(), 1);
+            assert_eq!(real_imp[0].name, "Preset for Hab");
+            assert_eq!(real_imp[0].config.tuning, "highly restricted");
+            assert_eq!(real_imp[0].config.congestion_provider, "cubic");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

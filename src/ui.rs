@@ -1,14 +1,13 @@
 use crate::config::{APP_VERSION, AppConfig, NetworkSettings, import_ghast_dpapi_config};
 use crate::engine::{self, ApplyOutcome, NicInfo};
-use crate::icons;
+use crate::icons::{self, UiIcon};
 use crate::install::{self, UpdateCheckResult};
 use crate::presets::{self, Preset};
 use eframe::egui;
 use fastframe_shell::{Closed, Headless, Resident, Waker};
-use fastframe_tray::{Event as TrayEvent, Tray};
+use fastframe_tray::{Config as TrayConfig, Event as TrayEvent, MenuItem, Tray};
 use fastframe_ui::{
-    Button, Dialog, GroupBox, Input, Picker, Slider, Tag, Theme, TitleBar, Toggle,
-    picker_styles, tokens,
+    Button, Dialog, GroupBox, Input, Picker, Slider, Tag, Theme, Toggle, picker_styles, tokens,
 };
 use std::collections::BTreeSet;
 use std::path::PathBuf;
@@ -17,6 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 
 const LOOK_NAMES: [&str; 4] = ["Fastframe", "Studio", "Shadcn", "Signal"];
+const HEADER_HEIGHT: f32 = 52.0;
 
 #[derive(Debug)]
 enum WorkerMsg {
@@ -35,6 +35,30 @@ enum PendingAction {
     Restart,
 }
 
+pub fn spawn_tray(waker: Waker, running: bool) -> Option<Tray> {
+    Tray::spawn(
+        TrayConfig {
+            id: "openghast",
+            title: if running {
+                "OpenGhast: Running".to_owned()
+            } else {
+                "OpenGhast: Stopped".to_owned()
+            },
+            icon: icons::tray_icon_rgba,
+            template_icon: None,
+            themed_icon: false,
+            menu: vec![
+                MenuItem::action("show", "Show OpenGhast"),
+                MenuItem::Separator,
+                MenuItem::action("toggle", if running { "Stop" } else { "Run" }),
+                MenuItem::Separator,
+                MenuItem::action("quit", "Stop & Quit"),
+            ],
+        },
+        move || waker.wake(),
+    )
+}
+
 pub struct OpenGhastApp {
     config_dir: PathBuf,
     state_dir: PathBuf,
@@ -43,17 +67,17 @@ pub struct OpenGhastApp {
     presets: Vec<Preset>,
     /// 0 = Settings, 1 = Presets, 2 = Advanced
     tab: usize,
-    /// Dedicated App Preferences screen toggled from the top-right button.
     show_preferences: bool,
 
     // Runtime & worker state
     busy: bool,
     busy_label: String,
-    status_notice: Option<(bool, String)>, // (is_error, message)
+    status_notice: Option<(bool, String)>,
     primary_nic: Option<NicInfo>,
     detected_mtu: Option<u32>,
     update_info: Option<UpdateCheckResult>,
     startup_enabled: bool,
+    installed_on_pc: bool,
 
     // Presets UI state
     search_presets: String,
@@ -65,6 +89,7 @@ pub struct OpenGhastApp {
     rename_preset_buf: String,
 
     // Confirmation modals
+    show_first_run_install: bool,
     confirm_adapter_restart: Option<PendingAction>,
     confirm_restore_defaults: bool,
     confirm_uninstall: bool,
@@ -87,7 +112,7 @@ pub struct OpenGhastApp {
     tx: Sender<WorkerMsg>,
     rx: Receiver<WorkerMsg>,
 
-    // Optional headless/CLI screenshot capture
+    // Optional CLI screenshot capture
     screenshot_out: Option<PathBuf>,
     screenshot_frames: u32,
     screenshot_requested: bool,
@@ -99,20 +124,33 @@ impl OpenGhastApp {
         config_dir: PathBuf,
         state_dir: PathBuf,
         is_portable: bool,
-        tray: Option<Tray>,
         waker: Waker,
         show_flag: Arc<AtomicBool>,
         auto_apply: bool,
+        is_screenshot_mode: bool,
     ) -> Self {
         let cfg = AppConfig::load_or_create(&config_dir);
         let presets = presets::load_presets(&config_dir);
         let startup_enabled = install::query_launch_at_startup();
+        let installed_on_pc = install::is_installed_on_pc() || install::is_running_installed();
         let primary_nic = engine::discover_primary_nic();
         let themes: Vec<Theme> = Theme::built_in()
             .into_iter()
             .chain(fastframe_ui::presets::themes().iter().cloned())
             .collect();
         let (tx, rx) = mpsc::channel();
+
+        let tray = if cfg.show_tray_icon && !is_screenshot_mode {
+            spawn_tray(waker.clone(), cfg.running)
+        } else {
+            None
+        };
+
+        let show_first_run_install = !is_screenshot_mode
+            && !auto_apply
+            && !is_portable
+            && !installed_on_pc
+            && !cfg.install_prompt_seen;
 
         Self {
             config_dir,
@@ -129,6 +167,7 @@ impl OpenGhastApp {
             detected_mtu: None,
             update_info: None,
             startup_enabled,
+            installed_on_pc,
             search_presets: String::new(),
             select_mode: false,
             selected_presets: BTreeSet::new(),
@@ -136,6 +175,7 @@ impl OpenGhastApp {
             new_preset_name: String::new(),
             rename_preset_id: None,
             rename_preset_buf: String::new(),
+            show_first_run_install,
             confirm_adapter_restart: None,
             confirm_restore_defaults: false,
             confirm_uninstall: false,
@@ -160,6 +200,7 @@ impl OpenGhastApp {
 
     pub fn set_screenshot_target(&mut self, path: PathBuf, tab_arg: Option<&str>) {
         self.screenshot_out = Some(path);
+        self.show_first_run_install = false;
         match tab_arg {
             Some("presets") | Some("1") => self.tab = 1,
             Some("advanced") | Some("2") => self.tab = 2,
@@ -201,7 +242,19 @@ impl OpenGhastApp {
         let _ = presets::save_presets(&self.config_dir, &self.presets);
     }
 
-    fn sync_tray(&mut self) {
+    fn sync_tray_presence(&mut self) {
+        if self.cfg.show_tray_icon {
+            if self.tray.is_none() {
+                self.tray = spawn_tray(self.waker.clone(), self.cfg.running);
+            }
+            self.sync_tray_labels();
+        } else {
+            self.tray = None;
+            self.cfg.close_to_tray = false;
+        }
+    }
+
+    fn sync_tray_labels(&mut self) {
         if let Some(tray) = &mut self.tray {
             tray.set_label("toggle", if self.cfg.running { "Stop" } else { "Run" });
             let tip = if self.cfg.running {
@@ -352,7 +405,7 @@ impl OpenGhastApp {
                     }
                     self.cfg.last_run_settings = Some(self.cfg.settings.clone());
                     self.save_cfg();
-                    self.sync_tray();
+                    self.sync_tray_labels();
                     let msg = if !out.notes.is_empty() {
                         format!("Tweaks applied. {}", out.notes.join(" "))
                     } else if out.adapter_restarted {
@@ -371,7 +424,7 @@ impl OpenGhastApp {
                             self.cfg.running = false;
                             self.cfg.last_run_settings = None;
                             self.save_cfg();
-                            self.sync_tray();
+                            self.sync_tray_labels();
                             self.status_notice =
                                 Some((false, "Stopped. Tweaks restored.".to_owned()));
                         }
@@ -420,18 +473,19 @@ impl OpenGhastApp {
         }
     }
 
-    fn info_badge(ui: &mut egui::Ui, tip: &str) {
+    fn info_icon(ui: &mut egui::Ui, tip: &str) {
         let t = tokens(ui.ctx());
-        let resp = ui.label(
-            egui::RichText::new("(i)")
-                .small()
-                .color(t.muted_foreground),
-        );
+        let resp = ui.add(UiIcon::Info.image(t.muted_foreground, 15.0));
         resp.on_hover_text(tip);
     }
 
+    /// Custom borderless window header:
+    /// - Left: pixel-glitch G logo + OpenGhast
+    /// - True dead-center: Settings | Presets | Advanced
+    /// - Right: Gear icon button + native Windows caption buttons (Minimize / Maximize / Close)
     fn draw_header(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        let t = tokens(&ctx);
         let tex = self
             .logo_tex
             .get_or_insert_with(|| {
@@ -443,26 +497,67 @@ impl OpenGhastApp {
             })
             .clone();
 
-        TitleBar::new().height(54.0).show(ui, |bar| {
-            bar.left(|ui| {
-                ui.add(egui::Image::new((tex.id(), egui::vec2(28.0, 28.0))));
-                ui.add_space(6.0);
+        let (header_rect, _) = ui.allocate_exact_size(
+            egui::vec2(ui.available_width(), HEADER_HEIGHT),
+            egui::Sense::hover(),
+        );
+
+        // Background + bottom divider
+        ui.painter().rect_filled(header_rect, 0.0, t.background);
+        ui.painter().line_segment(
+            [
+                egui::pos2(header_rect.left(), header_rect.bottom()),
+                egui::pos2(header_rect.right(), header_rect.bottom()),
+            ],
+            egui::Stroke::new(1.0, t.border),
+        );
+
+        // Register window drag & double-click maximize before widgets so clicks on controls win.
+        fastframe_titlebar::drag(ui, header_rect);
+
+        let room = fastframe_titlebar::footprint(&ctx, HEADER_HEIGHT);
+
+        // 1. Left brand block
+        let left_rect = egui::Rect::from_min_max(
+            egui::pos2(header_rect.left() + 14.0 + room.left, header_rect.top()),
+            egui::pos2(header_rect.left() + 200.0, header_rect.bottom()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(left_rect)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+            |ui| {
+                ui.add(egui::Image::new((tex.id(), egui::vec2(26.0, 26.0))));
+                ui.add_space(8.0);
                 ui.label(
                     egui::RichText::new("OpenGhast")
                         .font(fastframe_fonts::Weight::SemiBold.font_id(15.0)),
                 );
-            });
+            },
+        );
 
-            bar.center(|ui| {
+        // 2. True dead-center 3-tab navigation (or "App Settings" title)
+        let center_w = 260.0;
+        let cx = header_rect.center().x;
+        let center_rect = egui::Rect::from_min_max(
+            egui::pos2(cx - center_w * 0.5, header_rect.top()),
+            egui::pos2(cx + center_w * 0.5, header_rect.bottom()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(center_rect)
+                .layout(egui::Layout::centered_and_justified(
+                    egui::Direction::LeftToRight,
+                )),
+            |ui| {
                 if self.show_preferences {
                     ui.label(
                         egui::RichText::new("App Settings")
-                            .font(fastframe_fonts::Weight::SemiBold.font_id(14.0)),
+                            .font(fastframe_fonts::Weight::SemiBold.font_id(15.0)),
                     );
                 } else {
-                    let t = tokens(ui.ctx());
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 22.0;
+                        ui.spacing_mut().item_spacing.x = 24.0;
                         for (idx, label) in ["Settings", "Presets", "Advanced"].iter().enumerate() {
                             let active = self.tab == idx;
                             let color = if active {
@@ -478,7 +573,7 @@ impl OpenGhastApp {
                             let resp = ui.add(
                                 egui::Button::new(
                                     egui::RichText::new(*label)
-                                        .font(weight.font_id(14.0))
+                                        .font(weight.font_id(14.5))
                                         .color(color),
                                 )
                                 .frame(false)
@@ -500,27 +595,57 @@ impl OpenGhastApp {
                         }
                     });
                 }
-            });
+            },
+        );
 
-            bar.right(|ui| {
-                let mode_lbl = if self.cfg.dark_mode { "Light" } else { "Dark" };
-                if ui.add(Button::ghost(mode_lbl).small()).clicked() {
-                    self.cfg.dark_mode = !self.cfg.dark_mode;
-                    self.theme_dirty = true;
-                    self.save_cfg();
-                }
-                ui.add_space(4.0);
-                let pref_lbl = if self.show_preferences { "Back" } else { "Config" };
-                let pref_btn = if self.show_preferences {
-                    Button::primary(pref_lbl).small()
+        // 3. Right Gear icon button (sits neatly left of Windows Minimize/Maximize/Close)
+        let right_edge = header_rect.right() - room.right - 10.0;
+        let right_rect = egui::Rect::from_min_max(
+            egui::pos2(right_edge - 96.0, header_rect.top()),
+            egui::pos2(right_edge, header_rect.bottom()),
+        );
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(right_rect)
+                .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            |ui| {
+                if self.show_preferences {
+                    if ui
+                        .add(
+                            Button::new("Back")
+                                .icon(UiIcon::ArrowLeft.image(t.foreground, 15.0))
+                                .small(),
+                        )
+                        .clicked()
+                    {
+                        self.show_preferences = false;
+                    }
                 } else {
-                    Button::new(pref_lbl).small()
-                };
-                if ui.add(pref_btn).clicked() {
-                    self.show_preferences = !self.show_preferences;
+                    let gear_btn = Button::icon_only(UiIcon::Settings.image(t.foreground, 18.0))
+                        .tooltip("App Settings")
+                        .height(32.0);
+                    if ui.add(gear_btn).clicked() {
+                        self.show_preferences = true;
+                    }
                 }
-            });
-        });
+            },
+        );
+
+        // 4. Native Windows caption buttons (Minimize / Maximize / Close)
+        fastframe_titlebar::controls(
+            ui,
+            &fastframe_titlebar::Style {
+                icon: t.foreground,
+                button: t.muted,
+                header_height: HEADER_HEIGHT,
+            },
+            &fastframe_titlebar::Labels {
+                minimize: "Minimize",
+                maximize: "Maximize",
+                restore: "Restore",
+                close: "Close",
+            },
+        );
     }
 
     fn draw_footer(&mut self, ui: &mut egui::Ui) {
@@ -534,51 +659,48 @@ impl OpenGhastApp {
             ui.set_width(ui.available_width());
             ui.horizontal(|ui| {
                 if self.busy {
-                    ui.add(Tag::info(&self.busy_label).small());
+                    ui.add(Tag::info(&self.busy_label));
                 } else if self.cfg.running {
-                    ui.add(Tag::success("Running").small());
+                    ui.add(Tag::success("Running"));
                 } else {
-                    ui.add(Tag::new("Stopped").small());
+                    ui.add(Tag::new("Stopped"));
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 if let Some((is_err, msg)) = &self.status_notice {
                     let color = if *is_err {
                         t.danger.background
                     } else {
                         t.muted_foreground
                     };
-                    ui.label(egui::RichText::new(msg).color(color));
+                    ui.label(egui::RichText::new(msg).size(13.5).color(color));
                 } else if let Some(nic) = &self.primary_nic {
                     ui.label(
-                        egui::RichText::new(format!(
-                            "{} (MTU {})",
-                            nic.friendly_name, nic.mtu
-                        ))
-                        .small()
-                        .color(t.muted_foreground),
+                        egui::RichText::new(format!("{} (MTU {})", nic.friendly_name, nic.mtu))
+                            .size(13.5)
+                            .color(t.muted_foreground),
                     );
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if self.cfg.running {
                         if ui
-                            .add_enabled(!self.busy, Button::destructive("Stop").height(32.0))
+                            .add_enabled(!self.busy, Button::destructive("Stop").height(34.0))
                             .clicked()
                         {
                             self.spawn_stop(true, false);
                         }
                         if self.cfg.is_dirty() {
-                            ui.add_space(6.0);
+                            ui.add_space(8.0);
                             if ui
-                                .add_enabled(!self.busy, Button::primary("Restart").height(32.0))
+                                .add_enabled(!self.busy, Button::primary("Restart").height(34.0))
                                 .clicked()
                             {
                                 self.request_start(PendingAction::Restart);
                             }
                         }
                     } else if ui
-                        .add_enabled(!self.busy, Button::primary("Run").height(32.0))
+                        .add_enabled(!self.busy, Button::primary("Run").height(34.0))
                         .clicked()
                     {
                         self.request_start(PendingAction::Start);
@@ -588,29 +710,29 @@ impl OpenGhastApp {
         });
     }
 
-    /// Centered Settings tab modeled after Ghast's clean layout (fits on one screen without scrolling).
     fn draw_settings_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let t = tokens(ui.ctx());
-        let col_w = 500.0_f32.min(ui.available_width() - 24.0);
-        let side_pad = ((ui.available_width() - col_w) * 0.5).max(8.0);
+        let col_w = 520.0_f32.min(ui.available_width() - 32.0);
+        let side_pad = ((ui.available_width() - col_w) * 0.5).max(12.0);
 
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.add_space(side_pad);
-            ui.vertical(|ui| {
+        ui.add_space(18.0);
+        let pad_i8 = side_pad.round().clamp(12.0, 127.0) as i8;
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(pad_i8, 0))
+            .show(ui, |ui| {
                 ui.set_width(col_w);
-                ui.spacing_mut().item_spacing.y = 14.0;
+                ui.spacing_mut().item_spacing.y = 15.0;
 
-                // Smart Packets
+                // Packet Optimization
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Smart Packets")
+                        egui::RichText::new("Packet Optimization")
                             .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                     );
-                    Self::info_badge(
+                    Self::info_icon(
                         ui,
-                        "Disables Nagle packet batching (TCPNoDelay & TcpAckFrequency).",
+                        "Sends TCP packets immediately without Nagle buffering (TCPNoDelay and TcpAckFrequency).",
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -630,10 +752,14 @@ impl OpenGhastApp {
                             egui::RichText::new("Latency")
                                 .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                         );
-                        Self::info_badge(ui, "1 = fastest packet ACK, 255 = relaxed.");
+                        Self::info_icon(
+                            ui,
+                            "Sets TCP acknowledgment aggressiveness. Lower values acknowledge faster.",
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new(format!("{}", self.cfg.settings.latency))
+                                    .size(13.5)
                                     .color(t.muted_foreground),
                             );
                         });
@@ -656,9 +782,9 @@ impl OpenGhastApp {
                             egui::RichText::new("Responsiveness")
                                 .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                         );
-                        Self::info_badge(
+                        Self::info_icon(
                             ui,
-                            "100% = No Limit. Values 1 to 99% cap outgoing QoS throughput.",
+                            "100% disables QoS rate capping. Values 1 to 99% cap outgoing QoS throughput.",
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let lbl = if self.cfg.settings.responsiveness >= 100 {
@@ -666,7 +792,7 @@ impl OpenGhastApp {
                             } else {
                                 format!("{}%", self.cfg.settings.responsiveness)
                             };
-                            ui.label(egui::RichText::new(lbl).color(t.muted_foreground));
+                            ui.label(egui::RichText::new(lbl).size(13.5).color(t.muted_foreground));
                         });
                     });
                     let mut resp = self.cfg.settings.responsiveness as f32;
@@ -679,11 +805,11 @@ impl OpenGhastApp {
                     }
                 });
 
-                // Tuning & Type side-by-side (2-column row like Ghast)
+                // Tuning & Type side-by-side
                 ui.add_space(2.0);
                 let gap = 16.0;
                 let half_w = (col_w - gap) * 0.5;
-                ui.horizontal(|ui| {
+                ui.horizontal_top(|ui| {
                     ui.vertical(|ui| {
                         ui.set_width(half_w);
                         ui.spacing_mut().item_spacing.y = 6.0;
@@ -692,7 +818,7 @@ impl OpenGhastApp {
                                 egui::RichText::new("Tuning")
                                     .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                             );
-                            Self::info_badge(ui, "Windows TCP Receive Window Auto-Tuning level.");
+                            Self::info_icon(ui, "Windows TCP Receive Window Auto-Tuning level.");
                         });
                         let mut tuning = self.cfg.settings.tuning.clone();
                         let r = ui.add(
@@ -722,9 +848,9 @@ impl OpenGhastApp {
                                 egui::RichText::new("Type")
                                     .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                             );
-                            Self::info_badge(
+                            Self::info_icon(
                                 ui,
-                                "Optimizes TCP window size and retries for your line type.",
+                                "Selects TCP window sizing and retransmission profile for your line.",
                             );
                         });
                         let mut conn = self.cfg.settings.connection_type.clone();
@@ -746,13 +872,13 @@ impl OpenGhastApp {
 
                 ui.add_space(4.0);
 
-                // Is Your Connection Stable?
+                // Stable Connection
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Is Your Connection Stable?")
+                        egui::RichText::new("Stable Connection")
                             .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                     );
-                    Self::info_badge(ui, "Enables ECN, RSC, and 2000ms Initial RTO.");
+                    Self::info_icon(ui, "Enables ECN, RSC, and 2000ms Initial RTO for stable lines.");
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(Toggle::without_label(
@@ -765,15 +891,15 @@ impl OpenGhastApp {
                     });
                 });
 
-                // Competitive Mode
+                // Low-Latency Mode
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Competitive Mode")
+                        egui::RichText::new("Low-Latency Mode")
                             .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                     );
-                    Self::info_badge(
+                    Self::info_icon(
                         ui,
-                        "Keeps default Windows TTL for competitive anti-cheat safety.",
+                        "Preserves default Windows IP TTL instead of overriding DefaultTTL.",
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -788,18 +914,18 @@ impl OpenGhastApp {
                 });
 
                 if self.cfg.is_dirty() {
-                    ui.add_space(6.0);
+                    ui.add_space(4.0);
                     ui.vertical_centered(|ui| {
                         ui.label(
                             egui::RichText::new(
-                                "Your settings have changed. Stop and Run the optimizer again.",
+                                "Settings changed. Stop and Run again to apply.",
                             )
+                            .size(13.5)
                             .color(t.danger.background),
                         );
                     });
                 }
             });
-        });
 
         if changed {
             self.cfg.settings.normalize();
@@ -807,17 +933,16 @@ impl OpenGhastApp {
         }
     }
 
-    /// Two-column Presets page modeled after Ghast's Presets view.
     fn draw_presets_tab(&mut self, ui: &mut egui::Ui) {
         let t = tokens(ui.ctx());
-        let max_w = 740.0_f32.min(ui.available_width() - 24.0);
-        let side_pad = ((ui.available_width() - max_w) * 0.5).max(8.0);
+        let max_w = 740.0_f32.min(ui.available_width() - 32.0);
+        let side_pad = ((ui.available_width() - max_w) * 0.5).max(12.0);
 
         let mut apply_cfg: Option<(String, NetworkSettings)> = None;
         let mut commit_rename: Option<(u64, String)> = None;
 
-        ui.add_space(10.0);
-        let pad_i8 = side_pad.round().clamp(8.0, 120.0) as i8;
+        ui.add_space(14.0);
+        let pad_i8 = side_pad.round().clamp(12.0, 127.0) as i8;
         egui::Frame::NONE
             .inner_margin(egui::Margin::symmetric(pad_i8, 0))
             .show(ui, |ui| {
@@ -828,7 +953,7 @@ impl OpenGhastApp {
                     ui.add(
                         Input::search(&mut self.search_presets)
                             .placeholder("Search Presets")
-                            .width(210.0),
+                            .width(220.0),
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if self.select_mode {
@@ -870,7 +995,7 @@ impl OpenGhastApp {
                                     .collect();
                                 if let Some(path) = rfd::FileDialog::new()
                                     .set_file_name("openghast-presets.json")
-                                    .add_filter("Ghast JSON", &["json"])
+                                    .add_filter("Preset JSON", &["json"])
                                     .save_file()
                                 {
                                     match presets::export_presets_to_file(&path, &chosen) {
@@ -894,13 +1019,13 @@ impl OpenGhastApp {
                                 }
                             }
                         } else {
-                            if ui.add(Button::primary("Create Preset").small()).clicked() {
+                            if ui.add(Button::primary("New Preset").small()).clicked() {
                                 self.new_preset_name.clear();
                                 self.show_create_preset = true;
                             }
-                            if ui.add(Button::new("Import Preset").small()).clicked() {
+                            if ui.add(Button::new("Import").small()).clicked() {
                                 if let Some(path) = rfd::FileDialog::new()
-                                    .add_filter("Ghast / OpenGhast Preset", &["json", "ini"])
+                                    .add_filter("Preset JSON or INI", &["json", "ini"])
                                     .pick_file()
                                 {
                                     match presets::import_presets_from_file(&path) {
@@ -917,7 +1042,7 @@ impl OpenGhastApp {
                                     }
                                 }
                             }
-                            if ui.add(Button::new("Select Mode").small()).clicked() {
+                            if ui.add(Button::new("Select").small()).clicked() {
                                 self.select_mode = true;
                                 self.selected_presets.clear();
                             }
@@ -927,7 +1052,6 @@ impl OpenGhastApp {
 
                 ui.add_space(16.0);
 
-                // Filter list
                 let query = self.search_presets.trim().to_ascii_lowercase();
                 let visible: Vec<Preset> = self
                     .presets
@@ -940,11 +1064,12 @@ impl OpenGhastApp {
                     ui.vertical_centered(|ui| {
                         ui.add_space(40.0);
                         ui.label(
-                            egui::RichText::new("No matching presets.").color(t.muted_foreground),
+                            egui::RichText::new("No matching presets.")
+                                .size(14.0)
+                                .color(t.muted_foreground),
                         );
                     });
                 } else {
-                    // Clean 2-column grid matching Ghast's layout
                     let gap = 16.0;
                     let card_w = (max_w - gap) * 0.5;
                     egui::ScrollArea::vertical()
@@ -963,7 +1088,7 @@ impl OpenGhastApp {
                                             .inner_margin(egui::Margin::symmetric(14, 10));
                                         card.show(ui, |ui| {
                                             ui.set_width(card_w - 30.0);
-                                            ui.set_min_height(30.0);
+                                            ui.set_min_height(32.0);
                                             ui.horizontal(|ui| {
                                                 if self.select_mode {
                                                     let mut checked =
@@ -1070,35 +1195,47 @@ impl OpenGhastApp {
         }
     }
 
-    /// Centered Advanced tab modeled after Ghast's Advanced view (fits cleanly without scrolling).
     fn draw_advanced_tab(&mut self, ui: &mut egui::Ui) {
         let mut changed = false;
         let t = tokens(ui.ctx());
-        let col_w = 500.0_f32.min(ui.available_width() - 24.0);
-        let side_pad = ((ui.available_width() - col_w) * 0.5).max(8.0);
+        let col_w = 520.0_f32.min(ui.available_width() - 32.0);
+        let side_pad = ((ui.available_width() - col_w) * 0.5).max(12.0);
 
-        ui.add_space(14.0);
-        ui.horizontal(|ui| {
-            ui.add_space(side_pad);
-            ui.vertical(|ui| {
+        ui.add_space(18.0);
+        let pad_i8 = side_pad.round().clamp(12.0, 127.0) as i8;
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(pad_i8, 0))
+            .show(ui, |ui| {
                 ui.set_width(col_w);
-                ui.spacing_mut().item_spacing.y = 14.0;
+                ui.spacing_mut().item_spacing.y = 15.0;
 
-                // MTU Size (Automatic toggle + optional manual slider)
+                // MTU Size with full-size Auto / Manual segmented selector
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.spacing_mut().item_spacing.y = 8.0;
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("MTU Size")
                                 .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                         );
-                        Self::info_badge(
+                        Self::info_icon(
                             ui,
-                            "Maximum Transmission Unit. Automatic detects optimal Path MTU.",
+                            "Maximum Transmission Unit. Auto probes the largest non-fragmented Path MTU.",
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add_enabled(!self.busy, Button::new("Detect").small())
+                                .clicked()
+                            {
+                                self.spawn_mtu_detect();
+                            }
+                            ui.add_space(8.0);
                             let mut is_auto = self.cfg.settings.mtu == 0;
-                            if ui.add(Toggle::without_label(&mut is_auto)).changed() {
+                            let r = ui.add(
+                                Picker::new("mtu_mode_pick", &mut is_auto)
+                                    .style(&picker_styles::Segmented)
+                                    .items([(true, "Auto"), (false, "Manual")]),
+                            );
+                            if r.changed() {
                                 self.cfg.settings.mtu = if is_auto {
                                     0
                                 } else {
@@ -1106,11 +1243,6 @@ impl OpenGhastApp {
                                 };
                                 changed = true;
                             }
-                            ui.label(
-                                egui::RichText::new("Automatic (Recommended)")
-                                    .small()
-                                    .color(t.muted_foreground),
-                            );
                         });
                     });
 
@@ -1121,7 +1253,7 @@ impl OpenGhastApp {
                                 .add(
                                     Slider::new(&mut mtu_f, 576.0..=1500.0)
                                         .step(2.0)
-                                        .length(col_w - 130.0),
+                                        .length(col_w - 60.0),
                                 )
                                 .changed()
                             {
@@ -1132,19 +1264,14 @@ impl OpenGhastApp {
                             }
                             ui.label(
                                 egui::RichText::new(format!("{}", self.cfg.settings.mtu))
+                                    .size(13.5)
                                     .color(t.muted_foreground),
                             );
-                            if ui
-                                .add_enabled(!self.busy, Button::new("Detect").small())
-                                .clicked()
-                            {
-                                self.spawn_mtu_detect();
-                            }
                         });
                     } else if let Some(d) = self.detected_mtu {
                         ui.label(
-                            egui::RichText::new(format!("Detected optimal MTU: {d}"))
-                                .small()
+                            egui::RichText::new(format!("Detected Path MTU: {d}"))
+                                .size(13.5)
                                 .color(t.muted_foreground),
                         );
                     }
@@ -1158,10 +1285,14 @@ impl OpenGhastApp {
                             egui::RichText::new("Packets Delay")
                                 .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                         );
-                        Self::info_badge(ui, "TcpDelAckTicks (0 = immediate ACK, 6 = max delay).");
+                        Self::info_icon(
+                            ui,
+                            "TcpDelAckTicks timer value (0 for immediate ACK, up to 6).",
+                        );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
                                 egui::RichText::new(format!("{}", self.cfg.settings.packets_delay))
+                                    .size(13.5)
                                     .color(t.muted_foreground),
                             );
                         });
@@ -1184,9 +1315,9 @@ impl OpenGhastApp {
                             egui::RichText::new("Network Priority")
                                 .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                         );
-                        Self::info_badge(
+                        Self::info_icon(
                             ui,
-                            "Controls SystemResponsiveness network allocation (0 to 100).",
+                            "Adjusts Windows Multimedia SystemResponsiveness share (0 to 100).",
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
@@ -1194,6 +1325,7 @@ impl OpenGhastApp {
                                     "{}",
                                     self.cfg.settings.network_priority
                                 ))
+                                .size(13.5)
                                 .color(t.muted_foreground),
                             );
                         });
@@ -1214,9 +1346,9 @@ impl OpenGhastApp {
                         egui::RichText::new("Congestion Provider")
                             .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                     );
-                    Self::info_badge(
+                    Self::info_icon(
                         ui,
-                        "TCP congestion algorithm (falls back to CUBIC if unsupported).",
+                        "Windows TCP congestion control algorithm (falls back to CUBIC if unsupported).",
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let mut cong = self.cfg.settings.congestion_provider.clone();
@@ -1239,17 +1371,17 @@ impl OpenGhastApp {
                     });
                 });
 
-                ui.add_space(4.0);
+                ui.add_space(2.0);
 
-                // Priority Mode
+                // Process Priority
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Priority Mode")
+                        egui::RichText::new("Process Priority")
                             .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                     );
-                    Self::info_badge(
+                    Self::info_icon(
                         ui,
-                        "Boosts Minecraft process priority to High while running.",
+                        "Sets running game process priority class to High while active.",
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1263,15 +1395,15 @@ impl OpenGhastApp {
                     });
                 });
 
-                // Network Power Saving Features
+                // Adapter Power Saving
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Network Power Saving Features")
+                        egui::RichText::new("Adapter Power Saving")
                             .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                     );
-                    Self::info_badge(
+                    Self::info_icon(
                         ui,
-                        "Turn OFF to disable EEE and Green Ethernet (briefly restarts adapter).",
+                        "Disable to turn off EEE and Green Ethernet on the primary NIC.",
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1285,7 +1417,6 @@ impl OpenGhastApp {
                     });
                 });
             });
-        });
 
         if changed {
             self.cfg.settings.normalize();
@@ -1293,282 +1424,393 @@ impl OpenGhastApp {
         }
     }
 
-    /// Clean, spacious 2-column App Preferences screen opened from the top-right Config button.
+    /// Clean, spacious 2-column App Settings view opened by the top-right Gear icon.
     fn draw_preferences_page(&mut self, ui: &mut egui::Ui) {
         let t = tokens(ui.ctx());
-        let max_w = 740.0_f32.min(ui.available_width() - 24.0);
-        let side_pad = ((ui.available_width() - max_w) * 0.5).max(8.0);
+        let max_w = 740.0_f32.min(ui.available_width() - 32.0);
+        let side_pad = ((ui.available_width() - max_w) * 0.5).max(12.0);
         let gap = 16.0;
         let col_w = (max_w - gap) * 0.5;
 
-        ui.add_space(12.0);
-        ui.horizontal(|ui| {
-            ui.add_space(side_pad);
-            ui.horizontal_top(|ui| {
-                // Left column: Startup & Appearance
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    ui.spacing_mut().item_spacing.y = 12.0;
+        ui.add_space(14.0);
+        let pad_i8 = side_pad.round().clamp(12.0, 127.0) as i8;
+        egui::Frame::NONE
+            .inner_margin(egui::Margin::symmetric(pad_i8, 0))
+            .show(ui, |ui| {
+                ui.horizontal_top(|ui| {
+                    // Left column: Startup & Tray + Appearance
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        ui.spacing_mut().item_spacing.y = 12.0;
 
-                    GroupBox::new().title("Startup & Tray").show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 10.0;
-                        ui.horizontal(|ui| {
-                            ui.label("Launch at Startup");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(Toggle::without_label(&mut self.startup_enabled))
-                                        .changed()
-                                    {
-                                        match install::set_launch_at_startup(self.startup_enabled) {
-                                            Ok(()) => {
-                                                self.cfg.launch_at_startup = self.startup_enabled;
-                                                self.save_cfg();
-                                            }
-                                            Err(err) => {
-                                                self.startup_enabled = !self.startup_enabled;
-                                                self.status_notice = Some((true, err));
-                                            }
-                                        }
-                                    }
-                                },
-                            );
-                        });
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("Apply on Startup");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(Toggle::without_label(&mut self.cfg.apply_on_startup))
-                                        .changed()
-                                    {
-                                        self.save_cfg();
-                                    }
-                                },
-                            );
-                        });
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("Close to Tray");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add(Toggle::without_label(&mut self.cfg.close_to_tray))
-                                        .changed()
-                                    {
-                                        self.save_cfg();
-                                    }
-                                },
-                            );
-                        });
-                    });
-
-                    GroupBox::new().title("Appearance").show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 10.0;
-                        ui.vertical(|ui| {
-                            ui.label(egui::RichText::new("Look").small().color(t.muted_foreground));
-                            ui.add_space(4.0);
-                            let mut cur = self.cfg.look.clone();
-                            let r = ui.add(
-                                Picker::new("look_pick", &mut cur)
-                                    .style(&picker_styles::Segmented)
-                                    .items(LOOK_NAMES.map(|n| (n.to_ascii_lowercase(), n))),
-                            );
-                            if r.changed() && cur != self.cfg.look {
-                                self.cfg.look = cur;
-                                self.theme_dirty = true;
-                                self.save_cfg();
-                            }
-                        });
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("Theme");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    let mut chosen = self.cfg.theme.clone();
-                                    let mut items: Vec<(Option<String>, String)> =
-                                        vec![(None, "Default".to_owned())];
-                                    for th in &self.themes {
-                                        items.push((Some(th.name.clone()), th.name.clone()));
-                                    }
-                                    let r = ui.add(
-                                        Picker::new("theme_pick", &mut chosen)
-                                            .items(items)
-                                            .width(170.0),
-                                    );
-                                    if r.changed() && chosen != self.cfg.theme {
-                                        self.cfg.theme = chosen;
-                                        self.theme_dirty = true;
-                                        self.save_cfg();
-                                    }
-                                },
-                            );
-                        });
-                    });
-                });
-
-                ui.add_space(gap);
-
-                // Right column: Ghast Config, Install/Portable, Updates, Reset
-                ui.vertical(|ui| {
-                    ui.set_width(col_w);
-                    ui.spacing_mut().item_spacing.y = 12.0;
-
-                    GroupBox::new().title("Ghast Config & Reset").show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 10.0;
-                        ui.horizontal(|ui| {
-                            ui.label("Import Ghast Config");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui.add(Button::new("Import").small()).clicked() {
-                                        match import_ghast_dpapi_config() {
-                                            Ok(imported) => {
-                                                self.cfg.settings = imported;
-                                                if self.cfg.settings.mtu >= 576 {
-                                                    self.cfg.manual_mtu_value =
-                                                        self.cfg.settings.mtu;
+                        GroupBox::new().title("Startup & Tray").show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            ui.horizontal(|ui| {
+                                ui.label("Launch at Startup");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(Toggle::without_label(&mut self.startup_enabled))
+                                            .changed()
+                                        {
+                                            match install::set_launch_at_startup(
+                                                self.startup_enabled,
+                                            ) {
+                                                Ok(()) => {
+                                                    self.cfg.launch_at_startup =
+                                                        self.startup_enabled;
+                                                    self.save_cfg();
                                                 }
-                                                self.save_cfg();
-                                                self.status_notice = Some((
-                                                    false,
-                                                    "Imported Ghast config.".to_owned(),
-                                                ));
+                                                Err(err) => {
+                                                    self.startup_enabled = !self.startup_enabled;
+                                                    self.status_notice = Some((true, err));
+                                                }
                                             }
-                                            Err(err) => self.status_notice = Some((true, err)),
                                         }
-                                    }
-                                },
-                            );
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Apply on Startup");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(Toggle::without_label(
+                                                &mut self.cfg.apply_on_startup,
+                                            ))
+                                            .changed()
+                                        {
+                                            self.save_cfg();
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("System Tray Icon");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add(Toggle::without_label(
+                                                &mut self.cfg.show_tray_icon,
+                                            ))
+                                            .changed()
+                                        {
+                                            self.sync_tray_presence();
+                                            self.save_cfg();
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Minimize to Tray on Close");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                self.cfg.show_tray_icon,
+                                                Toggle::without_label(&mut self.cfg.close_to_tray),
+                                            )
+                                            .changed()
+                                        {
+                                            self.save_cfg();
+                                        }
+                                    },
+                                );
+                            });
                         });
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label("Windows Settings");
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !self.busy,
-                                            Button::destructive("Restore").small(),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.confirm_restore_defaults = true;
-                                    }
-                                },
-                            );
+
+                        GroupBox::new().title("Appearance").show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            ui.horizontal(|ui| {
+                                ui.label("Mode");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let mut dark = self.cfg.dark_mode;
+                                        let r = ui.add(
+                                            Picker::new("mode_pick", &mut dark)
+                                                .style(&picker_styles::Segmented)
+                                                .items([(true, "Dark"), (false, "Light")]),
+                                        );
+                                        if r.changed() && dark != self.cfg.dark_mode {
+                                            self.cfg.dark_mode = dark;
+                                            self.theme_dirty = true;
+                                            self.save_cfg();
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            ui.vertical(|ui| {
+                                ui.label(
+                                    egui::RichText::new("Style")
+                                        .size(13.0)
+                                        .color(t.muted_foreground),
+                                );
+                                ui.add_space(4.0);
+                                let mut cur = self.cfg.look.clone();
+                                let r = ui.add(
+                                    Picker::new("look_pick", &mut cur)
+                                        .style(&picker_styles::Segmented)
+                                        .items(LOOK_NAMES.map(|n| (n.to_ascii_lowercase(), n))),
+                                );
+                                if r.changed() && cur != self.cfg.look {
+                                    self.cfg.look = cur;
+                                    self.theme_dirty = true;
+                                    self.save_cfg();
+                                }
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Theme");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        let mut chosen = self.cfg.theme.clone();
+                                        let mut items: Vec<(Option<String>, String)> =
+                                            vec![(None, "Default".to_owned())];
+                                        for th in &self.themes {
+                                            items.push((Some(th.name.clone()), th.name.clone()));
+                                        }
+                                        let r = ui.add(
+                                            Picker::new("theme_pick", &mut chosen)
+                                                .items(items)
+                                                .width(175.0),
+                                        );
+                                        if r.changed() && chosen != self.cfg.theme {
+                                            self.cfg.theme = chosen;
+                                            self.theme_dirty = true;
+                                            self.save_cfg();
+                                        }
+                                    },
+                                );
+                            });
                         });
                     });
 
-                    GroupBox::new().title("Install & Updates").show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 10.0;
-                        ui.horizontal(|ui| {
-                            let mode_text = if self.is_portable {
-                                "Portable"
-                            } else if install::is_running_installed() {
-                                "Installed"
-                            } else {
-                                "Standalone"
-                            };
-                            ui.label("Mode");
-                            ui.add(Tag::new(mode_text).small());
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if install::is_running_installed() {
+                    ui.add_space(gap);
+
+                    // Right column: Config & Reset + Install & Updates
+                    ui.vertical(|ui| {
+                        ui.set_width(col_w);
+                        ui.spacing_mut().item_spacing.y = 12.0;
+
+                        GroupBox::new().title("Config & Reset").show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            ui.horizontal(|ui| {
+                                ui.label("Import Local Config");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.add(Button::new("Import").small()).clicked() {
+                                            match import_ghast_dpapi_config() {
+                                                Ok(imported) => {
+                                                    self.cfg.settings = imported;
+                                                    if self.cfg.settings.mtu >= 576 {
+                                                        self.cfg.manual_mtu_value =
+                                                            self.cfg.settings.mtu;
+                                                    }
+                                                    self.save_cfg();
+                                                    self.status_notice = Some((
+                                                        false,
+                                                        "Imported existing config.".to_owned(),
+                                                    ));
+                                                }
+                                                Err(err) => self.status_notice = Some((true, err)),
+                                            }
+                                        }
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label("Windows Settings");
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
                                         if ui
                                             .add_enabled(
                                                 !self.busy,
-                                                Button::destructive("Uninstall").small(),
+                                                Button::destructive("Restore").small(),
                                             )
                                             .clicked()
                                         {
-                                            self.confirm_uninstall = true;
+                                            self.confirm_restore_defaults = true;
                                         }
-                                    } else {
-                                        if ui.add(Button::primary("Install").small()).clicked() {
-                                            match install::install_to_pc() {
-                                                Ok(dst) => {
-                                                    self.status_notice = Some((
-                                                        false,
-                                                        format!("Installed to {}", dst.display()),
-                                                    ));
-                                                }
-                                                Err(err) => {
-                                                    self.status_notice = Some((true, err));
-                                                }
-                                            }
-                                        }
-                                        if !self.is_portable
-                                            && ui.add(Button::new("Portable").small()).clicked()
-                                        {
-                                            match install::enable_portable_here() {
-                                                Ok(_) => {
-                                                    self.is_portable = true;
-                                                    self.status_notice = Some((
-                                                        false,
-                                                        "Portable mode enabled.".to_owned(),
-                                                    ));
-                                                }
-                                                Err(err) => {
-                                                    self.status_notice = Some((true, err));
-                                                }
-                                            }
-                                        }
-                                    }
-                                },
-                            );
+                                    },
+                                );
+                            });
                         });
-                        ui.separator();
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new(format!("v{APP_VERSION}"))
-                                    .color(t.muted_foreground),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .add_enabled(
-                                            !self.busy,
-                                            Button::new("Check Updates").small(),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.spawn_update_check();
-                                    }
-                                    if let Some(info) = &self.update_info {
-                                        if info.update_available
-                                            && ui
-                                                .add(Button::primary("Open Release").small())
+
+                        GroupBox::new().title("Install & Updates").show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 10.0;
+                            ui.horizontal(|ui| {
+                                let mode_text = if self.is_portable {
+                                    "Portable"
+                                } else if self.installed_on_pc {
+                                    "Installed"
+                                } else {
+                                    "Standalone"
+                                };
+                                ui.label("Mode");
+                                ui.add(Tag::new(mode_text).small());
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if self.installed_on_pc {
+                                            if ui
+                                                .add_enabled(
+                                                    !self.busy,
+                                                    Button::destructive("Uninstall").small(),
+                                                )
                                                 .clicked()
-                                        {
-                                            ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                                &info.release_url,
-                                            ));
+                                            {
+                                                self.confirm_uninstall = true;
+                                            }
+                                        } else {
+                                            if ui.add(Button::primary("Install").small()).clicked()
+                                            {
+                                                match install::install_to_pc() {
+                                                    Ok(dst) => {
+                                                        self.installed_on_pc = true;
+                                                        self.cfg.install_prompt_seen = true;
+                                                        self.save_cfg();
+                                                        self.status_notice = Some((
+                                                            false,
+                                                            format!(
+                                                                "Installed to {}",
+                                                                dst.display()
+                                                            ),
+                                                        ));
+                                                    }
+                                                    Err(err) => {
+                                                        self.status_notice = Some((true, err));
+                                                    }
+                                                }
+                                            }
+                                            if !self.is_portable
+                                                && ui.add(Button::new("Portable").small()).clicked()
+                                            {
+                                                match install::enable_portable_here() {
+                                                    Ok(_) => {
+                                                        self.is_portable = true;
+                                                        self.cfg.install_prompt_seen = true;
+                                                        self.save_cfg();
+                                                        self.status_notice = Some((
+                                                            false,
+                                                            "Portable mode enabled.".to_owned(),
+                                                        ));
+                                                    }
+                                                    Err(err) => {
+                                                        self.status_notice = Some((true, err));
+                                                    }
+                                                }
+                                            }
                                         }
-                                    }
-                                },
-                            );
+                                    },
+                                );
+                            });
+                            ui.separator();
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("v{APP_VERSION}"))
+                                        .size(13.5)
+                                        .color(t.muted_foreground),
+                                );
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui
+                                            .add_enabled(
+                                                !self.busy,
+                                                Button::new("Check Updates").small(),
+                                            )
+                                            .clicked()
+                                        {
+                                            self.spawn_update_check();
+                                        }
+                                        if let Some(info) = &self.update_info {
+                                            if info.update_available
+                                                && ui
+                                                    .add(Button::primary("Open Release").small())
+                                                    .clicked()
+                                            {
+                                                ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                    &info.release_url,
+                                                ));
+                                            }
+                                        }
+                                    },
+                                );
+                            });
                         });
                     });
                 });
             });
-        });
     }
 
     fn draw_dialogs(&mut self, ctx: &egui::Context) {
+        // First-time Install popup
+        let mut choice: Option<&str> = None;
+        Dialog::new("first_run_install_dlg")
+            .title("Install OpenGhast?")
+            .description(
+                "Install OpenGhast to your PC with Start Menu shortcuts and an uninstaller, or keep running in portable mode.",
+            )
+            .footer(|ui| {
+                if ui.add(Button::primary("Install")).clicked() {
+                    choice = Some("install");
+                    ui.close();
+                }
+                if ui.add(Button::new("Portable")).clicked() {
+                    choice = Some("portable");
+                    ui.close();
+                }
+                if ui.add(Button::ghost("Skip")).clicked() {
+                    choice = Some("skip");
+                    ui.close();
+                }
+            })
+            .show(ctx, &mut self.show_first_run_install, |_| {});
+        if let Some(act) = choice {
+            self.cfg.install_prompt_seen = true;
+            match act {
+                "install" => match install::install_to_pc() {
+                    Ok(dst) => {
+                        self.installed_on_pc = true;
+                        self.status_notice =
+                            Some((false, format!("Installed to {}", dst.display())));
+                    }
+                    Err(err) => self.status_notice = Some((true, err)),
+                },
+                "portable" => match install::enable_portable_here() {
+                    Ok(_) => {
+                        self.is_portable = true;
+                        self.status_notice = Some((false, "Portable mode enabled.".to_owned()));
+                    }
+                    Err(err) => self.status_notice = Some((true, err)),
+                },
+                _ => {}
+            }
+            self.save_cfg();
+        } else if !self.show_first_run_install && !self.cfg.install_prompt_seen && !self.installed_on_pc && !self.is_portable && self.screenshot_out.is_none() {
+            // Closed via Escape or overlay click
+            self.cfg.install_prompt_seen = true;
+            self.save_cfg();
+        }
+
         // Create Preset modal
         let mut create_ok = false;
         Dialog::new("create_preset_dlg")
-            .title("Create Preset")
-            .description("Saves your current Settings and Advanced configuration.")
+            .title("New Preset")
+            .description("Saves current Settings and Advanced values as a reusable preset.")
             .footer(|ui| {
                 if ui.add(Button::primary("Create")).clicked() {
                     create_ok = true;
@@ -1599,9 +1841,9 @@ impl OpenGhastApp {
             let mut open = true;
             let mut confirm = false;
             Dialog::new("nic_restart_dlg")
-                .title("Network Restart Required")
+                .title("Adapter Restart Required")
                 .description(
-                    "Your network adapter will briefly disconnect (~2s) to apply MTU or Power Saving changes.",
+                    "Your network adapter will briefly disconnect (~2s) to apply MTU or power-saving changes.",
                 )
                 .footer(|ui| {
                     if ui.add(Button::primary("Continue")).clicked() {
@@ -1625,7 +1867,9 @@ impl OpenGhastApp {
         let mut restore_confirmed = false;
         Dialog::new("restore_defaults_dlg")
             .title("Restore Windows Settings")
-            .description("Reverts TCP/IP, QoS, and NIC changes back to your original Windows state.")
+            .description(
+                "Reverts TCP/IP, QoS, and adapter changes back to your captured Windows baseline.",
+            )
             .footer(|ui| {
                 if ui.add(Button::destructive("Restore")).clicked() {
                     restore_confirmed = true;
@@ -1644,7 +1888,9 @@ impl OpenGhastApp {
         let mut uninstall_confirmed = false;
         Dialog::new("uninstall_dlg")
             .title("Uninstall OpenGhast")
-            .description("Restores Windows network settings, removes shortcuts and startup task, and exits.")
+            .description(
+                "Restores Windows network settings, removes shortcuts and startup task, and exits.",
+            )
             .footer(|ui| {
                 if ui.add(Button::destructive("Uninstall")).clicked() {
                     uninstall_confirmed = true;
@@ -1657,6 +1903,7 @@ impl OpenGhastApp {
             .show(ctx, &mut self.confirm_uninstall, |_| {});
         if uninstall_confirmed {
             let _ = install::uninstall_from_pc(&self.state_dir);
+            self.installed_on_pc = false;
             self.quit_requested = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
@@ -1674,7 +1921,10 @@ impl eframe::App for AppWindow {
         self.0.poll_background(ctx);
 
         if ctx.input(|i| i.viewport().close_requested()) && !self.0.quit_requested {
-            if self.0.cfg.close_to_tray && self.0.tray.as_ref().is_some_and(Tray::is_shown) {
+            if self.0.cfg.show_tray_icon
+                && self.0.cfg.close_to_tray
+                && self.0.tray.as_ref().is_some_and(Tray::is_shown)
+            {
                 self.0.hide_intent = true;
             } else if self.0.cfg.running {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
@@ -1683,7 +1933,7 @@ impl eframe::App for AppWindow {
         }
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         let bg = tokens(&ctx).background;
 
@@ -1718,13 +1968,17 @@ impl eframe::App for AppWindow {
 
         self.0.draw_dialogs(&ctx);
 
+        // Borderless window resize edges & right-click system menu
+        fastframe_titlebar::resize(ui);
+        fastframe_titlebar::window_menu(frame, &ctx);
+
         if let Some(out_path) = self.0.screenshot_out.clone() {
             self.0.screenshot_frames += 1;
             if self.0.screenshot_done.load(Ordering::SeqCst) {
                 self.0.screenshot_out = None;
                 self.0.quit_requested = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-            } else if !self.0.screenshot_requested && self.0.screenshot_frames >= 4 {
+            } else if !self.0.screenshot_requested && self.0.screenshot_frames >= 5 {
                 self.0.screenshot_requested = true;
                 let done_flag = Arc::clone(&self.0.screenshot_done);
                 let waker = self.0.waker.clone();
@@ -1784,7 +2038,7 @@ impl Resident for OpenGhastApp {
     }
 
     fn start_hidden(&mut self) -> bool {
-        if self.tray.as_ref().is_some_and(Tray::is_shown) {
+        if self.cfg.show_tray_icon && self.tray.as_ref().is_some_and(Tray::is_shown) {
             self.hide_intent = true;
             true
         } else {

@@ -45,6 +45,10 @@ pub fn is_running_installed() -> bool {
         .eq_ignore_ascii_case(&inst.to_string_lossy())
 }
 
+pub fn is_installed_on_pc() -> bool {
+    installed_exe_path().is_some_and(|p| p.is_file())
+}
+
 /// Writes `openghast-portable.txt` next to the current executable so `fastframe-dirs`
 /// keeps all config, presets, and rollback snapshots beside `OpenGhast.exe`.
 pub fn enable_portable_here() -> Result<PathBuf, String> {

@@ -3,6 +3,24 @@ use std::sync::OnceLock;
 
 pub const APP_LOGO_PNG: &[u8] = include_bytes!("../assets/app-logo.png");
 
+fastframe_icons::icons! {
+    pub enum UiIcon {
+        prefix: "openghast-icon-",
+        directory: "../assets/",
+        Settings => lucide "settings",
+        Info => lucide "info",
+        ArrowLeft => lucide "arrow-left",
+        Sun => lucide "sun",
+        Moon => lucide "moon",
+    }
+}
+
+pub fn install_svg_icons(ctx: &egui::Context) {
+    egui_extras::install_image_loaders(ctx);
+    fastframe_icons::install::<UiIcon>(ctx);
+    fastframe_titlebar::install(ctx);
+}
+
 static DECODED_LOGO: OnceLock<image::RgbaImage> = OnceLock::new();
 
 pub fn base_logo() -> &'static image::RgbaImage {

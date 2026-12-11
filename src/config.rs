@@ -148,6 +148,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub theme: Option<String>,
     #[serde(default = "default_true")]
+    pub show_tray_icon: bool,
+    #[serde(default = "default_true")]
     pub close_to_tray: bool,
     #[serde(default)]
     pub launch_at_startup: bool,
@@ -155,6 +157,8 @@ pub struct AppConfig {
     pub apply_on_startup: bool,
     #[serde(default = "default_manual_mtu")]
     pub manual_mtu_value: u32,
+    #[serde(default)]
+    pub install_prompt_seen: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -177,10 +181,12 @@ impl Default for AppConfig {
             dark_mode: true,
             look: "fastframe".to_owned(),
             theme: None,
+            show_tray_icon: true,
             close_to_tray: true,
             launch_at_startup: false,
             apply_on_startup: true,
             manual_mtu_value: 1500,
+            install_prompt_seen: false,
         }
     }
 }

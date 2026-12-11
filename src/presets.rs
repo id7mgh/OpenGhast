@@ -16,7 +16,7 @@ pub fn default_presets() -> Vec<Preset> {
     vec![
         Preset {
             id: 1,
-            name: "Responsive (Fastest)".to_owned(),
+            name: "Low Latency".to_owned(),
             config: NetworkSettings {
                 smart_packets: true,
                 latency: 1,
@@ -54,7 +54,7 @@ pub fn default_presets() -> Vec<Preset> {
         },
         Preset {
             id: 3,
-            name: "Delayed (Slowest)".to_owned(),
+            name: "Conservative".to_owned(),
             config: NetworkSettings {
                 smart_packets: true,
                 latency: 255,
