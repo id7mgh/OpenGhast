@@ -2,8 +2,6 @@
   <img src="assets/readme-logo.png" alt="OpenGhast" width="280" />
 </p>
 
-<h1 align="center">OpenGhast</h1>
-
 <p align="center">
   Free, open-source Windows network optimizer built in <strong>100% Rust</strong> with <a href="https://fastframe.dev">fastframe</a>. A lightweight alternative to Ghast.io.
 </p>
