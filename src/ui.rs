@@ -28,7 +28,11 @@ enum WorkerMsg {
         quit_after: bool,
     },
     MtuDetected(Option<MtuProbeOutcome>),
-    UpdateChecked(Result<UpdateCheckResult, String>),
+    UpdateChecked {
+        result: Result<UpdateCheckResult, String>,
+        silent: bool,
+    },
+    UpdateDownloaded(Result<PathBuf, String>),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,6 +162,20 @@ impl OpenGhastApp {
         } else {
             None
         };
+
+        // Silent background update check on normal launch so users see new releases right away.
+        if !is_screenshot_mode {
+            let tx_upd = tx.clone();
+            let waker_upd = waker.clone();
+            std::thread::spawn(move || {
+                let res = install::check_github_update();
+                let _ = tx_upd.send(WorkerMsg::UpdateChecked {
+                    result: res,
+                    silent: true,
+                });
+                waker_upd.wake();
+            });
+        }
 
         // Always ask Install/Portable (or Update/Uninstall) whenever running a newly downloaded exe
         // outside the install directory that has not been dismissed yet.
@@ -391,7 +409,26 @@ impl OpenGhastApp {
         let waker = self.waker.clone();
         std::thread::spawn(move || {
             let res = install::check_github_update();
-            let _ = tx.send(WorkerMsg::UpdateChecked(res));
+            let _ = tx.send(WorkerMsg::UpdateChecked {
+                result: res,
+                silent: false,
+            });
+            waker.wake();
+        });
+    }
+
+    fn spawn_download_update(&mut self, url: String) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.busy_label = "Downloading update...".to_owned();
+        self.status_notice = Some((false, "Downloading latest OpenGhast...".to_owned()));
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let res = install::download_and_install_update(&url);
+            let _ = tx.send(WorkerMsg::UpdateDownloaded(res));
             waker.wake();
         });
     }
@@ -452,8 +489,11 @@ impl OpenGhastApp {
         }
 
         while let Ok(msg) = self.rx.try_recv() {
-            self.busy = false;
-            self.busy_label.clear();
+            let is_silent_update = matches!(msg, WorkerMsg::UpdateChecked { silent: true, .. });
+            if !is_silent_update {
+                self.busy = false;
+                self.busy_label.clear();
+            }
             match msg {
                 WorkerMsg::Applied(Ok(out)) => {
                     self.cfg.running = true;
@@ -519,15 +559,33 @@ impl OpenGhastApp {
                         }
                     }
                 }
-                WorkerMsg::UpdateChecked(res) => match res {
+                WorkerMsg::UpdateChecked { result, silent } => match result {
                     Ok(info) => {
-                        let msg = if info.update_available {
-                            format!("Update available: v{}", info.latest_version)
+                        if info.update_available {
+                            let ver = info.latest_version.clone();
+                            self.update_info = Some(info);
+                            self.status_notice =
+                                Some((false, format!("Update available: v{ver}")));
                         } else {
-                            format!("Up to date (v{APP_VERSION}).")
-                        };
-                        self.update_info = Some(info);
-                        self.status_notice = Some((false, msg));
+                            self.update_info = Some(info);
+                            if !silent {
+                                self.status_notice =
+                                    Some((false, format!("Up to date (v{APP_VERSION}).")));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !silent {
+                            self.status_notice = Some((true, err));
+                        }
+                    }
+                },
+                WorkerMsg::UpdateDownloaded(res) => match res {
+                    Ok(_) => {
+                        self.status_notice =
+                            Some((false, "Update ready. Restarting...".to_owned()));
+                        self.quit_requested = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                     Err(err) => {
                         self.status_notice = Some((true, err));
@@ -922,6 +980,24 @@ impl OpenGhastApp {
                         .clicked()
                     {
                         self.request_start(PendingAction::Start);
+                    }
+
+                    if let Some(info) = self.update_info.clone() {
+                        if info.update_available {
+                            ui.add_space(8.0);
+                            let upd_lbl = format!("Update v{}", info.latest_version);
+                            if ui
+                                .add_enabled(!self.busy, Button::new(upd_lbl).height(34.0))
+                                .clicked()
+                            {
+                                if let Some(dl) = info.download_url {
+                                    self.spawn_download_update(dl);
+                                } else {
+                                    ui.ctx()
+                                        .open_url(egui::OpenUrl::new_tab(&info.release_url));
+                                }
+                            }
+                        }
                     }
                 });
             });
@@ -2005,15 +2081,26 @@ impl OpenGhastApp {
                                         {
                                             self.spawn_update_check();
                                         }
-                                        if let Some(info) = &self.update_info {
-                                            if info.update_available
-                                                && ui
+                                        if let Some(info) = self.update_info.clone() {
+                                            if info.update_available {
+                                                if let Some(dl) = info.download_url {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !self.busy,
+                                                            Button::primary("Update Now").small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.spawn_download_update(dl);
+                                                    }
+                                                } else if ui
                                                     .add(Button::primary("Open Release").small())
                                                     .clicked()
-                                            {
-                                                ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                                    &info.release_url,
-                                                ));
+                                                {
+                                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
+                                                        &info.release_url,
+                                                    ));
+                                                }
                                             }
                                         }
                                     },

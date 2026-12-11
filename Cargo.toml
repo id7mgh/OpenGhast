@@ -1,6 +1,6 @@
 [package]
 name = "openghast"
-version = "2.0.0"
+version = "2.0.1"
 edition = "2024"
 rust-version = "1.98"
 description = "Open-source, 100% Rust low-latency Windows network optimizer built with fastframe"

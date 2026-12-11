@@ -255,17 +255,30 @@ pub struct UpdateCheckResult {
     pub latest_version: String,
     pub update_available: bool,
     pub release_url: String,
+    pub download_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GitHubAsset {
+    name: String,
+    browser_download_url: String,
 }
 
 #[derive(Deserialize)]
 struct GitHubRelease {
     tag_name: String,
     html_url: String,
+    #[serde(default)]
+    assets: Vec<GitHubAsset>,
 }
 
 pub fn check_github_update() -> Result<UpdateCheckResult, String> {
+    check_github_update_against(APP_VERSION)
+}
+
+pub fn check_github_update_against(current_ver: &str) -> Result<UpdateCheckResult, String> {
     let mut resp = ureq::get(GITHUB_RELEASES_API)
-        .header("User-Agent", &format!("OpenGhast/{APP_VERSION}"))
+        .header("User-Agent", &format!("OpenGhast/{current_ver}"))
         .header("Accept", "application/vnd.github+json")
         .call()
         .map_err(|e| format!("Could not reach GitHub: {e}"))?;
@@ -274,12 +287,67 @@ pub fn check_github_update() -> Result<UpdateCheckResult, String> {
         .read_json()
         .map_err(|e| format!("Invalid GitHub response: {e}"))?;
     let latest = rel.tag_name.trim_start_matches(['v', 'V']).to_owned();
-    let avail = version_newer(&latest, APP_VERSION);
+    let avail = version_newer(&latest, current_ver);
+    let download_url = rel
+        .assets
+        .into_iter()
+        .find(|a| a.name.eq_ignore_ascii_case("OpenGhast.exe"))
+        .map(|a| a.browser_download_url);
     Ok(UpdateCheckResult {
         latest_version: latest,
         update_available: avail,
         release_url: rel.html_url,
+        download_url,
     })
+}
+
+/// Downloads the new `OpenGhast.exe` release binary, verifies its PE header, and schedules
+/// a headless swap + relaunch right after the current process exits.
+pub fn download_and_install_update(download_url: &str) -> Result<PathBuf, String> {
+    let target_exe = if is_running_installed() {
+        installed_exe_path().unwrap_or_else(|| std::env::current_exe().unwrap_or_default())
+    } else {
+        std::env::current_exe().map_err(|e| format!("Cannot locate current exe: {e}"))?
+    };
+    let parent = target_exe
+        .parent()
+        .ok_or_else(|| "Invalid executable directory".to_owned())?;
+    let staged = parent.join("OpenGhast.exe.new");
+
+    let mut resp = ureq::get(download_url)
+        .header("User-Agent", &format!("OpenGhast/{APP_VERSION}"))
+        .call()
+        .map_err(|e| format!("Download failed: {e}"))?;
+
+    let mut reader = resp.body_mut().as_reader();
+    let mut out = fs::File::create(&staged)
+        .map_err(|e| format!("Cannot write update file: {e}"))?;
+    let written = std::io::copy(&mut reader, &mut out)
+        .map_err(|e| format!("Failed saving update: {e}"))?;
+    drop(out);
+
+    // Sanity check: must be > 1 MB and start with valid Windows PE ("MZ") header.
+    let head = fs::read(&staged)
+        .map(|b| b.get(0..2).unwrap_or(&[]).to_vec())
+        .unwrap_or_default();
+    if written < 1_000_000 || head != b"MZ" {
+        let _ = fs::remove_file(&staged);
+        return Err("Downloaded file is not a valid Windows executable.".to_owned());
+    }
+
+    let staged_str = staged.to_string_lossy().into_owned();
+    let target_str = target_exe.to_string_lossy().into_owned();
+    let cmd = format!(
+        "for /L %i in (1,1,15) do (ping -n 2 127.0.0.1 >nul & move /y \"{staged_str}\" \"{target_str}\" >nul 2>&1 & if exist \"{target_str}\" if not exist \"{staged_str}\" (start \"\" \"{target_str}\" & exit /b 0))"
+    );
+    Command::new("cmd.exe")
+        .args(["/d", "/c", &cmd])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .map_err(|e| format!("Could not launch updater helper: {e}"))?;
+
+    // If installed on PC, also refresh DisplayVersion in Uninstall registry key on next launch.
+    Ok(target_exe)
 }
 
 fn version_newer(remote: &str, local: &str) -> bool {

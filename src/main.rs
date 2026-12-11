@@ -88,6 +88,7 @@ fn main() {
     let is_uninstall = args.iter().any(|a| a == "--uninstall");
     let is_portable_cmd = args.iter().any(|a| a == "--portable");
     let is_self_test = args.iter().any(|a| a == "--self-test");
+    let is_check_update = args.iter().any(|a| a == "--check-update");
     let screenshot_path = args
         .iter()
         .position(|a| a == "--screenshot")
@@ -103,6 +104,24 @@ fn main() {
 
     if is_self_test {
         std::process::exit(run_self_test(&config_dir));
+    }
+    if is_check_update {
+        match install::check_github_update() {
+            Ok(info) => {
+                println!(
+                    "CURRENT={} LATEST={} AVAILABLE={} ASSET={}",
+                    config::APP_VERSION,
+                    info.latest_version,
+                    info.update_available,
+                    info.download_url.as_deref().unwrap_or("none")
+                );
+                std::process::exit(0);
+            }
+            Err(err) => {
+                eprintln!("UPDATE_CHECK_ERR={err}");
+                std::process::exit(1);
+            }
+        }
     }
     if is_portable_cmd {
         let _ = install::enable_portable_here();
@@ -291,5 +310,28 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn updater_checks_github_release() {
+        let info = install::check_github_update_against("1.0.0")
+            .expect("GitHub releases/latest check should succeed over HTTPS");
+        assert!(
+            info.update_available,
+            "1.0.0 must see newer release (latest={})",
+            info.latest_version
+        );
+        assert!(
+            info.download_url
+                .as_deref()
+                .is_some_and(|u| u.ends_with("OpenGhast.exe")),
+            "Latest release must include OpenGhast.exe asset: {:?}",
+            info.download_url
+        );
+        println!(
+            "UPDATER_LIVE_OK latest={} asset={}",
+            info.latest_version,
+            info.download_url.as_deref().unwrap_or("")
+        );
     }
 }
