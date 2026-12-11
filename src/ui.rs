@@ -1,5 +1,5 @@
 use crate::config::{APP_VERSION, AppConfig, NetworkSettings, import_ghast_dpapi_config};
-use crate::engine::{self, ApplyOutcome, NicInfo};
+use crate::engine::{self, ApplyOutcome, MtuProbeOutcome, NicInfo};
 use crate::icons::{self, UiIcon};
 use crate::install::{self, UpdateCheckResult};
 use crate::presets::{self, Preset};
@@ -14,9 +14,11 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::Instant;
 
 const LOOK_NAMES: [&str; 4] = ["Fastframe", "Studio", "Shadcn", "Signal"];
 const HEADER_HEIGHT: f32 = 52.0;
+const TAB_ANIM_SECS: f32 = 0.22;
 
 #[derive(Debug)]
 enum WorkerMsg {
@@ -25,7 +27,7 @@ enum WorkerMsg {
         result: Result<usize, String>,
         quit_after: bool,
     },
-    MtuDetected(Option<u32>),
+    MtuDetected(Option<MtuProbeOutcome>),
     UpdateChecked(Result<UpdateCheckResult, String>),
 }
 
@@ -68,16 +70,19 @@ pub struct OpenGhastApp {
     /// 0 = Settings, 1 = Presets, 2 = Advanced
     tab: usize,
     show_preferences: bool,
+    tab_anim_start: Instant,
 
     // Runtime & worker state
     busy: bool,
     busy_label: String,
     status_notice: Option<(bool, String)>,
     primary_nic: Option<NicInfo>,
-    detected_mtu: Option<u32>,
+    detected_mtu: Option<MtuProbeOutcome>,
+    mtu_input: String,
     update_info: Option<UpdateCheckResult>,
     startup_enabled: bool,
     installed_on_pc: bool,
+    exe_fingerprint: String,
 
     // Presets UI state
     search_presets: String,
@@ -92,7 +97,6 @@ pub struct OpenGhastApp {
     show_first_run_install: bool,
     confirm_adapter_restart: Option<PendingAction>,
     confirm_restore_defaults: bool,
-    confirm_uninstall: bool,
 
     // Theme cache
     themes: Vec<Theme>,
@@ -103,6 +107,7 @@ pub struct OpenGhastApp {
     tray: Option<Tray>,
     waker: Waker,
     show_flag: Arc<AtomicBool>,
+    remote_quit_flag: Arc<AtomicBool>,
     hide_intent: bool,
     wants_show: bool,
     quit_requested: bool,
@@ -126,14 +131,22 @@ impl OpenGhastApp {
         is_portable: bool,
         waker: Waker,
         show_flag: Arc<AtomicBool>,
+        remote_quit_flag: Arc<AtomicBool>,
         auto_apply: bool,
         is_screenshot_mode: bool,
     ) -> Self {
         let cfg = AppConfig::load_or_create(&config_dir);
         let presets = presets::load_presets(&config_dir);
         let startup_enabled = install::query_launch_at_startup();
-        let installed_on_pc = install::is_installed_on_pc() || install::is_running_installed();
+        let running_installed = install::is_running_installed();
+        let installed_on_pc = install::is_installed_on_pc() || running_installed;
+        let exe_fingerprint = install::current_exe_fingerprint();
         let primary_nic = engine::discover_primary_nic();
+        let mtu_input = if cfg.settings.mtu >= 576 {
+            cfg.settings.mtu.to_string()
+        } else {
+            cfg.manual_mtu_value.clamp(576, 1500).to_string()
+        };
         let themes: Vec<Theme> = Theme::built_in()
             .into_iter()
             .chain(fastframe_ui::presets::themes().iter().cloned())
@@ -146,11 +159,13 @@ impl OpenGhastApp {
             None
         };
 
+        // Always ask Install/Portable (or Update/Uninstall) whenever running a newly downloaded exe
+        // outside the install directory that has not been dismissed yet.
         let show_first_run_install = !is_screenshot_mode
             && !auto_apply
             && !is_portable
-            && !installed_on_pc
-            && !cfg.install_prompt_seen;
+            && !running_installed
+            && cfg.dismissed_install_fingerprint.as_deref() != Some(exe_fingerprint.as_str());
 
         Self {
             config_dir,
@@ -160,14 +175,17 @@ impl OpenGhastApp {
             presets,
             tab: 0,
             show_preferences: false,
+            tab_anim_start: Instant::now(),
             busy: false,
             busy_label: String::new(),
             status_notice: None,
             primary_nic,
             detected_mtu: None,
+            mtu_input,
             update_info: None,
             startup_enabled,
             installed_on_pc,
+            exe_fingerprint,
             search_presets: String::new(),
             select_mode: false,
             selected_presets: BTreeSet::new(),
@@ -178,13 +196,13 @@ impl OpenGhastApp {
             show_first_run_install,
             confirm_adapter_restart: None,
             confirm_restore_defaults: false,
-            confirm_uninstall: false,
             themes,
             theme_dirty: true,
             logo_tex: None,
             tray,
             waker,
             show_flag,
+            remote_quit_flag,
             hide_intent: false,
             wants_show: false,
             quit_requested: false,
@@ -204,8 +222,29 @@ impl OpenGhastApp {
         match tab_arg {
             Some("presets") | Some("1") => self.tab = 1,
             Some("advanced") | Some("2") => self.tab = 2,
+            Some("advanced_manual") => {
+                self.tab = 2;
+                self.cfg.settings.mtu = 1492;
+                self.mtu_input = "1492".to_owned();
+            }
             Some("config") | Some("prefs") => self.show_preferences = true,
+            Some("install") => self.show_first_run_install = true,
             _ => self.tab = 0,
+        }
+    }
+
+    fn switch_tab(&mut self, next: usize) {
+        if self.tab != next || self.show_preferences {
+            self.tab = next;
+            self.show_preferences = false;
+            self.tab_anim_start = Instant::now();
+        }
+    }
+
+    fn set_preferences_open(&mut self, open: bool) {
+        if self.show_preferences != open {
+            self.show_preferences = open;
+            self.tab_anim_start = Instant::now();
         }
     }
 
@@ -230,6 +269,12 @@ impl OpenGhastApp {
             egui::Theme::Dark
         } else {
             egui::Theme::Light
+        });
+        // Prevent accidental text selection over labels/titlebar and make (i) tooltips appear instantly on hover.
+        ctx.all_styles_mut(|style| {
+            style.interaction.selectable_labels = false;
+            style.interaction.tooltip_delay = 0.0;
+            style.interaction.show_tooltips_only_when_still = false;
         });
         self.theme_dirty = false;
     }
@@ -330,7 +375,7 @@ impl OpenGhastApp {
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let mtu = engine::discover_max_path_mtu();
+            let mtu = engine::discover_max_path_mtu_detailed();
             let _ = tx.send(WorkerMsg::MtuDetected(mtu));
             waker.wake();
         });
@@ -357,6 +402,18 @@ impl OpenGhastApp {
             if self.cfg.apply_on_startup {
                 self.spawn_apply(false);
             }
+        }
+
+        if self.remote_quit_flag.swap(false, Ordering::SeqCst) {
+            if self.cfg.running {
+                let _ = engine::stop_and_restore(&self.state_dir, false);
+                self.cfg.running = false;
+                self.cfg.last_run_settings = None;
+                self.save_cfg();
+            }
+            self.quit_requested = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            return;
         }
 
         if self.show_flag.swap(false, Ordering::SeqCst) {
@@ -401,7 +458,11 @@ impl OpenGhastApp {
                 WorkerMsg::Applied(Ok(out)) => {
                     self.cfg.running = true;
                     if let Some(mtu) = out.discovered_mtu {
-                        self.detected_mtu = Some(mtu);
+                        self.detected_mtu = Some(MtuProbeOutcome {
+                            mtu,
+                            host: "auto".to_owned(),
+                            rtt_ms: 0,
+                        });
                     }
                     self.cfg.last_run_settings = Some(self.cfg.settings.clone());
                     self.save_cfg();
@@ -437,16 +498,20 @@ impl OpenGhastApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
-                WorkerMsg::MtuDetected(mtu) => {
-                    self.detected_mtu = mtu;
-                    match mtu {
-                        Some(m) => {
-                            self.cfg.manual_mtu_value = m;
+                WorkerMsg::MtuDetected(outcome) => {
+                    self.detected_mtu = outcome.clone();
+                    match outcome {
+                        Some(o) => {
+                            self.cfg.manual_mtu_value = o.mtu;
+                            self.mtu_input = o.mtu.to_string();
                             if self.cfg.settings.mtu != 0 {
-                                self.cfg.settings.mtu = m;
+                                self.cfg.settings.mtu = o.mtu;
                             }
                             self.save_cfg();
-                            self.status_notice = Some((false, format!("Optimal MTU: {m}")));
+                            self.status_notice = Some((
+                                false,
+                                format!("Optimal MTU: {} ({} ms via {})", o.mtu, o.rtt_ms, o.host),
+                            ));
                         }
                         None => {
                             self.status_notice =
@@ -474,15 +539,149 @@ impl OpenGhastApp {
     }
 
     fn info_icon(ui: &mut egui::Ui, tip: &str) {
-        let t = tokens(ui.ctx());
-        let resp = ui.add(UiIcon::Info.image(t.muted_foreground, 15.0));
+        let ctx = ui.ctx().clone();
+        let t = tokens(&ctx);
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+        let hover_t = ctx.animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.12);
+        let tint = egui::Color32::from_rgba_unmultiplied(
+            lerp_u8(t.muted_foreground.r(), t.foreground.r(), hover_t),
+            lerp_u8(t.muted_foreground.g(), t.foreground.g(), hover_t),
+            lerp_u8(t.muted_foreground.b(), t.foreground.b(), hover_t),
+            lerp_u8(t.muted_foreground.a(), t.foreground.a(), hover_t),
+        );
+        if hover_t > 0.01 {
+            ui.painter().circle_filled(
+                rect.center(),
+                10.0,
+                t.muted.gamma_multiply(hover_t * 0.85),
+            );
+        }
+        let img_rect = egui::Rect::from_center_size(rect.center(), egui::vec2(14.5, 14.5));
+        UiIcon::Info.image(tint, 14.5).paint_at(ui, img_rect);
         resp.on_hover_text(tip);
+    }
+
+    fn draw_caption_buttons(&self, ui: &mut egui::Ui, header_rect: egui::Rect) {
+        let ctx = ui.ctx().clone();
+        let t = tokens(&ctx);
+        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+
+        let btn_w = 32.0;
+        let btn_h = 28.0;
+        let gap = 4.0;
+        let right_pad = 10.0;
+        let cy = header_rect.center().y;
+        let close_right = header_rect.right() - right_pad;
+
+        let close_rect = egui::Rect::from_min_size(
+            egui::pos2(close_right - btn_w, cy - btn_h * 0.5),
+            egui::vec2(btn_w, btn_h),
+        );
+        let max_rect = egui::Rect::from_min_size(
+            egui::pos2(close_rect.left() - gap - btn_w, cy - btn_h * 0.5),
+            egui::vec2(btn_w, btn_h),
+        );
+        let min_rect = egui::Rect::from_min_size(
+            egui::pos2(max_rect.left() - gap - btn_w, cy - btn_h * 0.5),
+            egui::vec2(btn_w, btn_h),
+        );
+
+        let painter = ui.painter();
+
+        // Minimize
+        let min_resp = ui
+            .interact(min_rect, ui.scope_id().with("cap_min"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let min_hov = ctx.animate_bool_with_time(min_resp.id.with("h"), min_resp.hovered(), 0.12);
+        if min_hov > 0.01 {
+            let alpha = if min_resp.is_pointer_button_down_on() {
+                0.95
+            } else {
+                0.75 * min_hov
+            };
+            painter.rect_filled(min_rect, 7.0, t.muted.gamma_multiply(alpha));
+        }
+        let min_col = blend_color(t.muted_foreground, t.foreground, min_hov);
+        let mc = min_rect.center();
+        painter.line_segment(
+            [egui::pos2(mc.x - 5.0, mc.y + 0.5), egui::pos2(mc.x + 5.0, mc.y + 0.5)],
+            egui::Stroke::new(1.5, min_col),
+        );
+        if min_resp.clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+        }
+
+        // Maximize / Restore
+        let max_resp = ui
+            .interact(max_rect, ui.scope_id().with("cap_max"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let max_hov = ctx.animate_bool_with_time(max_resp.id.with("h"), max_resp.hovered(), 0.12);
+        if max_hov > 0.01 {
+            let alpha = if max_resp.is_pointer_button_down_on() {
+                0.95
+            } else {
+                0.75 * max_hov
+            };
+            painter.rect_filled(max_rect, 7.0, t.muted.gamma_multiply(alpha));
+        }
+        let max_col = blend_color(t.muted_foreground, t.foreground, max_hov);
+        let xc = max_rect.center();
+        if maximized {
+            let front = egui::Rect::from_center_size(
+                egui::pos2(xc.x - 1.0, xc.y + 1.0),
+                egui::vec2(7.5, 7.5),
+            );
+            painter.rect_stroke(front, 1.5, egui::Stroke::new(1.35, max_col), egui::StrokeKind::Middle);
+            painter.line_segment(
+                [egui::pos2(front.left() + 2.0, front.top() - 2.0), egui::pos2(front.right() + 2.0, front.top() - 2.0)],
+                egui::Stroke::new(1.35, max_col),
+            );
+            painter.line_segment(
+                [egui::pos2(front.right() + 2.0, front.top() - 2.0), egui::pos2(front.right() + 2.0, front.bottom() - 2.0)],
+                egui::Stroke::new(1.35, max_col),
+            );
+        } else {
+            let sq = egui::Rect::from_center_size(xc, egui::vec2(9.0, 9.0));
+            painter.rect_stroke(sq, 2.0, egui::Stroke::new(1.4, max_col), egui::StrokeKind::Middle);
+        }
+        if max_resp.clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+        }
+
+        // Close
+        let close_resp = ui
+            .interact(close_rect, ui.scope_id().with("cap_close"), egui::Sense::click())
+            .on_hover_cursor(egui::CursorIcon::PointingHand);
+        let close_hov =
+            ctx.animate_bool_with_time(close_resp.id.with("h"), close_resp.hovered(), 0.12);
+        if close_hov > 0.01 {
+            let fill = if close_resp.is_pointer_button_down_on() {
+                t.danger.background
+            } else {
+                t.danger.background.gamma_multiply(0.9 * close_hov)
+            };
+            painter.rect_filled(close_rect, 7.0, fill);
+        }
+        let close_col = blend_color(t.muted_foreground, egui::Color32::WHITE, close_hov);
+        let cc = close_rect.center();
+        let d = 4.2;
+        painter.line_segment(
+            [egui::pos2(cc.x - d, cc.y - d), egui::pos2(cc.x + d, cc.y + d)],
+            egui::Stroke::new(1.5, close_col),
+        );
+        painter.line_segment(
+            [egui::pos2(cc.x + d, cc.y - d), egui::pos2(cc.x - d, cc.y + d)],
+            egui::Stroke::new(1.5, close_col),
+        );
+        if close_resp.clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
     }
 
     /// Custom borderless window header:
     /// - Left: pixel-glitch G logo + OpenGhast
-    /// - True dead-center: Settings | Presets | Advanced
-    /// - Right: Gear icon button + native Windows caption buttons (Minimize / Maximize / Close)
+    /// - True dead-center: Settings | Presets | Advanced (with animated sliding underline)
+    /// - Right: Gear icon button + sleek rounded Minimize / Maximize / Close caption buttons
     fn draw_header(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         let t = tokens(&ctx);
@@ -512,94 +711,126 @@ impl OpenGhastApp {
             egui::Stroke::new(1.0, t.border),
         );
 
-        // Register window drag & double-click maximize before widgets so clicks on controls win.
+        // Register window drag & double-click maximize before interactive controls so clicks win.
         fastframe_titlebar::drag(ui, header_rect);
 
-        let room = fastframe_titlebar::footprint(&ctx, HEADER_HEIGHT);
-
-        // 1. Left brand block
-        let left_rect = egui::Rect::from_min_max(
-            egui::pos2(header_rect.left() + 14.0 + room.left, header_rect.top()),
-            egui::pos2(header_rect.left() + 200.0, header_rect.bottom()),
+        // 1. Left brand block (purely painted / non-interactive so dragging on logo or title drags the window)
+        let brand_y = header_rect.center().y;
+        let logo_rect = egui::Rect::from_min_size(
+            egui::pos2(header_rect.left() + 14.0, brand_y - 13.0),
+            egui::vec2(26.0, 26.0),
         );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(left_rect)
-                .layout(egui::Layout::left_to_right(egui::Align::Center)),
-            |ui| {
-                ui.add(egui::Image::new((tex.id(), egui::vec2(26.0, 26.0))));
-                ui.add_space(8.0);
-                ui.label(
-                    egui::RichText::new("OpenGhast")
-                        .font(fastframe_fonts::Weight::SemiBold.font_id(15.0)),
-                );
-            },
+        egui::Image::new((tex.id(), egui::vec2(26.0, 26.0))).paint_at(ui, logo_rect);
+        ui.painter().text(
+            egui::pos2(logo_rect.right() + 9.0, brand_y),
+            egui::Align2::LEFT_CENTER,
+            "OpenGhast",
+            fastframe_fonts::Weight::SemiBold.font_id(15.0),
+            t.foreground,
         );
 
         // 2. True dead-center 3-tab navigation (or "App Settings" title)
-        let center_w = 260.0;
+        let center_w = 270.0;
         let cx = header_rect.center().x;
         let center_rect = egui::Rect::from_min_max(
             egui::pos2(cx - center_w * 0.5, header_rect.top()),
             egui::pos2(cx + center_w * 0.5, header_rect.bottom()),
         );
-        ui.scope_builder(
-            egui::UiBuilder::new()
-                .max_rect(center_rect)
-                .layout(egui::Layout::centered_and_justified(
-                    egui::Direction::LeftToRight,
-                )),
-            |ui| {
-                if self.show_preferences {
-                    ui.label(
-                        egui::RichText::new("App Settings")
-                            .font(fastframe_fonts::Weight::SemiBold.font_id(15.0)),
-                    );
-                } else {
+        if self.show_preferences {
+            ui.painter().text(
+                center_rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "App Settings",
+                fastframe_fonts::Weight::SemiBold.font_id(15.0),
+                t.foreground,
+            );
+        } else {
+            let mut active_rect: Option<egui::Rect> = None;
+            let mut clicked_tab: Option<usize> = None;
+            ui.scope_builder(
+                egui::UiBuilder::new()
+                    .max_rect(center_rect)
+                    .layout(egui::Layout::centered_and_justified(
+                        egui::Direction::LeftToRight,
+                    )),
+                |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 24.0;
                         for (idx, label) in ["Settings", "Presets", "Advanced"].iter().enumerate() {
                             let active = self.tab == idx;
+                            let id = ui.scope_id().with(("nav_tab", idx));
+                            let hover_t = ctx.animate_bool_with_time(
+                                id,
+                                ui.ctx().data(|d| d.get_temp::<bool>(id).unwrap_or(false)),
+                                0.12,
+                            );
                             let color = if active {
                                 t.foreground
                             } else {
-                                t.muted_foreground
+                                blend_color(t.muted_foreground, t.foreground, hover_t * 0.7)
                             };
                             let weight = if active {
                                 fastframe_fonts::Weight::SemiBold
                             } else {
                                 fastframe_fonts::Weight::Medium
                             };
-                            let resp = ui.add(
-                                egui::Button::new(
-                                    egui::RichText::new(*label)
-                                        .font(weight.font_id(14.5))
-                                        .color(color),
+                            let resp = ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(*label)
+                                            .font(weight.font_id(14.5))
+                                            .color(color),
+                                    )
+                                    .frame(false)
+                                    .sense(egui::Sense::click()),
                                 )
-                                .frame(false)
-                                .sense(egui::Sense::click()),
-                            );
+                                .on_hover_cursor(egui::CursorIcon::PointingHand);
+                            ctx.data_mut(|d| d.insert_temp(id, resp.hovered()));
                             if resp.clicked() {
-                                self.tab = idx;
+                                clicked_tab = Some(idx);
                             }
                             if active {
-                                let rect = resp.rect;
-                                ui.painter().line_segment(
-                                    [
-                                        egui::pos2(rect.left(), rect.bottom() + 4.0),
-                                        egui::pos2(rect.right(), rect.bottom() + 4.0),
-                                    ],
-                                    egui::Stroke::new(2.0, t.primary.background),
-                                );
+                                active_rect = Some(resp.rect);
                             }
                         }
                     });
-                }
-            },
+                },
+            );
+            if let Some(next) = clicked_tab {
+                self.switch_tab(next);
+            }
+            if let Some(rect) = active_rect {
+                let anim_x = ctx.animate_value_with_time(
+                    egui::Id::unique("og_tab_ind_x"),
+                    rect.left(),
+                    0.18,
+                );
+                let anim_w = ctx.animate_value_with_time(
+                    egui::Id::unique("og_tab_ind_w"),
+                    rect.width(),
+                    0.18,
+                );
+                let y = rect.bottom() + 4.0;
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(egui::pos2(anim_x, y), egui::vec2(anim_w, 2.5)),
+                    1.25,
+                    t.primary.background,
+                );
+            }
+        }
+
+        // 3. Right Gear/Back button sitting cleanly left of our sleek caption buttons
+        let caption_total_w = 3.0 * 32.0 + 2.0 * 4.0 + 10.0; // 114px
+        let divider_x = header_rect.right() - caption_total_w - 8.0;
+        ui.painter().line_segment(
+            [
+                egui::pos2(divider_x, header_rect.center().y - 9.0),
+                egui::pos2(divider_x, header_rect.center().y + 9.0),
+            ],
+            egui::Stroke::new(1.0, t.border),
         );
 
-        // 3. Right Gear icon button (sits neatly left of Windows Minimize/Maximize/Close)
-        let right_edge = header_rect.right() - room.right - 10.0;
+        let right_edge = divider_x - 8.0;
         let right_rect = egui::Rect::from_min_max(
             egui::pos2(right_edge - 96.0, header_rect.top()),
             egui::pos2(right_edge, header_rect.bottom()),
@@ -618,34 +849,21 @@ impl OpenGhastApp {
                         )
                         .clicked()
                     {
-                        self.show_preferences = false;
+                        self.set_preferences_open(false);
                     }
                 } else {
-                    let gear_btn = Button::icon_only(UiIcon::Settings.image(t.foreground, 18.0))
+                    let gear_btn = Button::icon_only(UiIcon::Settings.image(t.foreground, 17.0))
                         .tooltip("App Settings")
-                        .height(32.0);
+                        .height(30.0);
                     if ui.add(gear_btn).clicked() {
-                        self.show_preferences = true;
+                        self.set_preferences_open(true);
                     }
                 }
             },
         );
 
-        // 4. Native Windows caption buttons (Minimize / Maximize / Close)
-        fastframe_titlebar::controls(
-            ui,
-            &fastframe_titlebar::Style {
-                icon: t.foreground,
-                button: t.muted,
-                header_height: HEADER_HEIGHT,
-            },
-            &fastframe_titlebar::Labels {
-                minimize: "Minimize",
-                maximize: "Maximize",
-                restore: "Restore",
-                close: "Close",
-            },
-        );
+        // 4. Custom sleek rounded caption buttons (Minimize / Maximize / Close)
+        self.draw_caption_buttons(ui, header_rect);
     }
 
     fn draw_footer(&mut self, ui: &mut egui::Ui) {
@@ -1179,6 +1397,7 @@ impl OpenGhastApp {
             self.cfg.settings = cfg;
             if self.cfg.settings.mtu >= 576 {
                 self.cfg.manual_mtu_value = self.cfg.settings.mtu;
+                self.mtu_input = self.cfg.settings.mtu.to_string();
             }
             self.save_cfg();
             self.status_notice = Some((false, format!("Applied preset '{name}'.")));
@@ -1236,11 +1455,13 @@ impl OpenGhastApp {
                                     .items([(true, "Auto"), (false, "Manual")]),
                             );
                             if r.changed() {
-                                self.cfg.settings.mtu = if is_auto {
-                                    0
+                                if is_auto {
+                                    self.cfg.settings.mtu = 0;
                                 } else {
-                                    self.cfg.manual_mtu_value.clamp(576, 1500)
-                                };
+                                    let val = self.cfg.manual_mtu_value.clamp(576, 1500);
+                                    self.cfg.settings.mtu = val;
+                                    self.mtu_input = val.to_string();
+                                }
                                 changed = true;
                             }
                         });
@@ -1252,25 +1473,59 @@ impl OpenGhastApp {
                             if ui
                                 .add(
                                     Slider::new(&mut mtu_f, 576.0..=1500.0)
-                                        .step(2.0)
-                                        .length(col_w - 60.0),
+                                        .step(1.0)
+                                        .length((col_w - 86.0).max(160.0)),
                                 )
                                 .changed()
                             {
                                 let v = (mtu_f.round() as u32).clamp(576, 1500);
                                 self.cfg.settings.mtu = v;
                                 self.cfg.manual_mtu_value = v;
+                                self.mtu_input = v.to_string();
                                 changed = true;
                             }
-                            ui.label(
-                                egui::RichText::new(format!("{}", self.cfg.settings.mtu))
-                                    .size(13.5)
-                                    .color(t.muted_foreground),
+                            ui.add_space(6.0);
+                            let inp = ui.add(
+                                Input::new(&mut self.mtu_input)
+                                    .placeholder("1500")
+                                    .width(74.0)
+                                    .small(),
                             );
+                            if inp.changed() {
+                                self.mtu_input.retain(|c| c.is_ascii_digit());
+                                if self.mtu_input.len() > 4 {
+                                    self.mtu_input.truncate(4);
+                                }
+                                if let Ok(v) = self.mtu_input.parse::<u32>() {
+                                    if (576..=1500).contains(&v) {
+                                        self.cfg.settings.mtu = v;
+                                        self.cfg.manual_mtu_value = v;
+                                        changed = true;
+                                    }
+                                }
+                            }
+                            let enter = inp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if inp.lost_focus() || enter {
+                                let clamped = self
+                                    .mtu_input
+                                    .parse::<u32>()
+                                    .unwrap_or(self.cfg.settings.mtu)
+                                    .clamp(576, 1500);
+                                self.cfg.settings.mtu = clamped;
+                                self.cfg.manual_mtu_value = clamped;
+                                self.mtu_input = clamped.to_string();
+                                changed = true;
+                            }
                         });
-                    } else if let Some(d) = self.detected_mtu {
+                    } else if let Some(d) = &self.detected_mtu {
+                        let detail = if d.rtt_ms > 0 {
+                            format!("Detected Path MTU: {} ({} ms via {})", d.mtu, d.rtt_ms, d.host)
+                        } else {
+                            format!("Detected Path MTU: {}", d.mtu)
+                        };
                         ui.label(
-                            egui::RichText::new(format!("Detected Path MTU: {d}"))
+                            egui::RichText::new(detail)
                                 .size(13.5)
                                 .color(t.muted_foreground),
                         );
@@ -1427,17 +1682,20 @@ impl OpenGhastApp {
     /// Clean, spacious 2-column App Settings view opened by the top-right Gear icon.
     fn draw_preferences_page(&mut self, ui: &mut egui::Ui) {
         let t = tokens(ui.ctx());
-        let max_w = 740.0_f32.min(ui.available_width() - 32.0);
+        let max_w = 760.0_f32.min(ui.available_width() - 32.0);
         let side_pad = ((ui.available_width() - max_w) * 0.5).max(12.0);
         let gap = 16.0;
         let col_w = (max_w - gap) * 0.5;
 
-        ui.add_space(14.0);
         let pad_i8 = side_pad.round().clamp(12.0, 127.0) as i8;
-        egui::Frame::NONE
-            .inner_margin(egui::Margin::symmetric(pad_i8, 0))
+        egui::ScrollArea::vertical()
+            .auto_shrink([false, false])
             .show(ui, |ui| {
-                ui.horizontal_top(|ui| {
+                ui.add_space(16.0);
+                egui::Frame::NONE
+                    .inner_margin(egui::Margin::symmetric(pad_i8, 0))
+                    .show(ui, |ui| {
+                        ui.horizontal_top(|ui| {
                     // Left column: Startup & Tray + Appearance
                     ui.vertical(|ui| {
                         ui.set_width(col_w);
@@ -1616,6 +1874,8 @@ impl OpenGhastApp {
                                                     if self.cfg.settings.mtu >= 576 {
                                                         self.cfg.manual_mtu_value =
                                                             self.cfg.settings.mtu;
+                                                        self.mtu_input =
+                                                            self.cfg.settings.mtu.to_string();
                                                     }
                                                     self.save_cfg();
                                                     self.status_notice = Some((
@@ -1672,7 +1932,12 @@ impl OpenGhastApp {
                                                 )
                                                 .clicked()
                                             {
-                                                self.confirm_uninstall = true;
+                                                let _ = install::uninstall_from_pc(&self.state_dir);
+                                                self.installed_on_pc = false;
+                                                self.quit_requested = true;
+                                                ui.ctx().send_viewport_cmd(
+                                                    egui::ViewportCommand::Close,
+                                                );
                                             }
                                         } else {
                                             if ui.add(Button::primary("Install").small()).clicked()
@@ -1681,6 +1946,8 @@ impl OpenGhastApp {
                                                     Ok(dst) => {
                                                         self.installed_on_pc = true;
                                                         self.cfg.install_prompt_seen = true;
+                                                        self.cfg.dismissed_install_fingerprint =
+                                                            Some(self.exe_fingerprint.clone());
                                                         self.save_cfg();
                                                         self.status_notice = Some((
                                                             false,
@@ -1702,6 +1969,8 @@ impl OpenGhastApp {
                                                     Ok(_) => {
                                                         self.is_portable = true;
                                                         self.cfg.install_prompt_seen = true;
+                                                        self.cfg.dismissed_install_fingerprint =
+                                                            Some(self.exe_fingerprint.clone());
                                                         self.save_cfg();
                                                         self.status_notice = Some((
                                                             false,
@@ -1753,34 +2022,61 @@ impl OpenGhastApp {
                         });
                     });
                 });
+                });
+                ui.add_space(18.0);
             });
     }
 
     fn draw_dialogs(&mut self, ctx: &egui::Context) {
-        // First-time Install popup
+        // First-time / downloaded-exe Install (or Update / Immediate Uninstall) popup
         let mut choice: Option<&str> = None;
+        let already_installed = self.installed_on_pc;
+        let dlg_title = if already_installed {
+            "OpenGhast Setup"
+        } else {
+            "Install OpenGhast?"
+        };
+        let dlg_desc = if already_installed {
+            "OpenGhast is already installed on this PC. Update your installation or uninstall it right away."
+        } else {
+            "Install OpenGhast to your PC with Start Menu shortcuts and an uninstaller, or use it in portable mode."
+        };
         Dialog::new("first_run_install_dlg")
-            .title("Install OpenGhast?")
-            .description(
-                "Install OpenGhast to your PC with Start Menu shortcuts and an uninstaller, or keep running in portable mode.",
-            )
+            .title(dlg_title)
+            .description(dlg_desc)
             .footer(|ui| {
-                if ui.add(Button::primary("Install")).clicked() {
-                    choice = Some("install");
-                    ui.close();
-                }
-                if ui.add(Button::new("Portable")).clicked() {
-                    choice = Some("portable");
-                    ui.close();
-                }
-                if ui.add(Button::ghost("Skip")).clicked() {
-                    choice = Some("skip");
-                    ui.close();
+                if already_installed {
+                    if ui.add(Button::primary("Update Install")).clicked() {
+                        choice = Some("install");
+                        ui.close();
+                    }
+                    if ui.add(Button::destructive("Uninstall")).clicked() {
+                        choice = Some("uninstall");
+                        ui.close();
+                    }
+                    if ui.add(Button::ghost("Open App")).clicked() {
+                        choice = Some("skip");
+                        ui.close();
+                    }
+                } else {
+                    if ui.add(Button::primary("Install")).clicked() {
+                        choice = Some("install");
+                        ui.close();
+                    }
+                    if ui.add(Button::new("Portable")).clicked() {
+                        choice = Some("portable");
+                        ui.close();
+                    }
+                    if ui.add(Button::ghost("Not Now")).clicked() {
+                        choice = Some("skip");
+                        ui.close();
+                    }
                 }
             })
             .show(ctx, &mut self.show_first_run_install, |_| {});
         if let Some(act) = choice {
             self.cfg.install_prompt_seen = true;
+            self.cfg.dismissed_install_fingerprint = Some(self.exe_fingerprint.clone());
             match act {
                 "install" => match install::install_to_pc() {
                     Ok(dst) => {
@@ -1790,6 +2086,12 @@ impl OpenGhastApp {
                     }
                     Err(err) => self.status_notice = Some((true, err)),
                 },
+                "uninstall" => {
+                    let _ = install::uninstall_from_pc(&self.state_dir);
+                    self.installed_on_pc = false;
+                    self.quit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
                 "portable" => match install::enable_portable_here() {
                     Ok(_) => {
                         self.is_portable = true;
@@ -1800,9 +2102,16 @@ impl OpenGhastApp {
                 _ => {}
             }
             self.save_cfg();
-        } else if !self.show_first_run_install && !self.cfg.install_prompt_seen && !self.installed_on_pc && !self.is_portable && self.screenshot_out.is_none() {
+        } else if !self.show_first_run_install
+            && self.cfg.dismissed_install_fingerprint.as_deref()
+                != Some(self.exe_fingerprint.as_str())
+            && !install::is_running_installed()
+            && !self.is_portable
+            && self.screenshot_out.is_none()
+        {
             // Closed via Escape or overlay click
             self.cfg.install_prompt_seen = true;
+            self.cfg.dismissed_install_fingerprint = Some(self.exe_fingerprint.clone());
             self.save_cfg();
         }
 
@@ -1883,31 +2192,21 @@ impl OpenGhastApp {
         if restore_confirmed {
             self.spawn_stop(true, false);
         }
-
-        // Uninstall modal
-        let mut uninstall_confirmed = false;
-        Dialog::new("uninstall_dlg")
-            .title("Uninstall OpenGhast")
-            .description(
-                "Restores Windows network settings, removes shortcuts and startup task, and exits.",
-            )
-            .footer(|ui| {
-                if ui.add(Button::destructive("Uninstall")).clicked() {
-                    uninstall_confirmed = true;
-                    ui.close();
-                }
-                if ui.add(Button::new("Cancel")).clicked() {
-                    ui.close();
-                }
-            })
-            .show(ctx, &mut self.confirm_uninstall, |_| {});
-        if uninstall_confirmed {
-            let _ = install::uninstall_from_pc(&self.state_dir);
-            self.installed_on_pc = false;
-            self.quit_requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-        }
     }
+}
+
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    let t = t.clamp(0.0, 1.0);
+    (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8
+}
+
+fn blend_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    egui::Color32::from_rgba_unmultiplied(
+        lerp_u8(a.r(), b.r(), t),
+        lerp_u8(a.g(), b.g(), t),
+        lerp_u8(a.b(), b.b(), t),
+        lerp_u8(a.a(), b.a(), t),
+    )
 }
 
 pub struct AppWindow(pub fastframe_shell::Held<OpenGhastApp>);
@@ -1955,6 +2254,23 @@ impl eframe::App for AppWindow {
             .frame(egui::Frame::NONE.fill(bg))
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                // Smooth slide-up + fade-in animation whenever switching between tabs or App Settings.
+                let (slide_y, alpha) = if self.0.screenshot_out.is_some() {
+                    (0.0_f32, 1.0_f32)
+                } else {
+                    let elapsed = self.0.tab_anim_start.elapsed().as_secs_f32();
+                    let raw = (elapsed / TAB_ANIM_SECS).clamp(0.0, 1.0);
+                    if raw < 1.0 {
+                        ctx.request_repaint();
+                    }
+                    let ease = 1.0 - (1.0 - raw).powi(3);
+                    ((1.0 - ease) * 18.0, ease.clamp(0.05, 1.0))
+                };
+                if slide_y > 0.05 {
+                    ui.add_space(slide_y);
+                }
+                ui.multiply_opacity(alpha);
+
                 if self.0.show_preferences {
                     self.0.draw_preferences_page(ui);
                 } else {

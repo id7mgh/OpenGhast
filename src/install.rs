@@ -49,6 +49,28 @@ pub fn is_installed_on_pc() -> bool {
     installed_exe_path().is_some_and(|p| p.is_file())
 }
 
+/// Stable fingerprint for the current executable path + file size + modified timestamp.
+/// Changes whenever the user downloads a fresh release or runs from a new location.
+pub fn current_exe_fingerprint() -> String {
+    let Ok(cur) = std::env::current_exe() else {
+        return format!("unknown:{APP_VERSION}");
+    };
+    let meta = fs::metadata(&cur).ok();
+    let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+    let mtime = meta
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    format!(
+        "{}|{}|{}|{}",
+        APP_VERSION,
+        cur.to_string_lossy().to_ascii_lowercase(),
+        len,
+        mtime
+    )
+}
+
 /// Writes `openghast-portable.txt` next to the current executable so `fastframe-dirs`
 /// keeps all config, presets, and rollback snapshots beside `OpenGhast.exe`.
 pub fn enable_portable_here() -> Result<PathBuf, String> {
@@ -68,7 +90,10 @@ pub fn enable_portable_here() -> Result<PathBuf, String> {
 /// Syncs Windows startup cleanly using an elevated Scheduled Task (so Admin tweaks apply
 /// silently at login without a UAC prompt) plus cleans up any legacy Run key entry.
 pub fn set_launch_at_startup(enabled: bool) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| format!("Cannot locate exe: {e}"))?;
+    let exe = installed_exe_path()
+        .filter(|p| p.is_file())
+        .or_else(|| std::env::current_exe().ok())
+        .ok_or_else(|| "Cannot locate exe".to_owned())?;
     let exe_str = exe.to_string_lossy();
 
     // Clean any HKCU Run key first to avoid duplicate launches.
@@ -187,13 +212,19 @@ pub fn uninstall_from_pc(state_dir: &Path) -> Result<(), String> {
     let _ = hkcu.delete_subkey_all(UNINSTALL_KEY);
 
     if let Some(dir) = default_install_dir() {
-        let dir_str = dir.to_string_lossy().into_owned();
-        // Schedule self-cleanup after exit if running from the install dir.
-        let cmd = format!("timeout /t 2 /nobreak >nul & rmdir /s /q \"{dir_str}\"");
-        let _ = Command::new("cmd.exe")
-            .args(["/d", "/c", &cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        // Try immediate removal first (succeeds when uninstalling from a downloaded exe).
+        if fs::remove_dir_all(&dir).is_err() && dir.exists() {
+            // If running from inside the install folder, wait for exit using `ping` (works headless
+            // without a console, unlike `timeout`), then remove the folder cleanly.
+            let dir_str = dir.to_string_lossy().into_owned();
+            let cmd = format!(
+                "for /L %i in (1,1,12) do (ping -n 2 127.0.0.1 >nul & rmdir /s /q \"{dir_str}\" 2>nul & if not exist \"{dir_str}\" exit /b 0)"
+            );
+            let _ = Command::new("cmd.exe")
+                .args(["/d", "/c", &cmd])
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
     }
     Ok(())
 }

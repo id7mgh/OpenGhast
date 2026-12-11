@@ -113,6 +113,11 @@ fn main() {
         return;
     }
     if is_uninstall {
+        // Ask any running tray-minimized instance to restore tweaks and exit cleanly first.
+        let slot = Slot::new("org.openghast.OpenGhast");
+        if matches!(slot.claim("quit", |_| None), Claim::Running(_)) {
+            std::thread::sleep(std::time::Duration::from_millis(700));
+        }
         let _ = install::uninstall_from_pc(&state_dir);
         return;
     }
@@ -122,6 +127,7 @@ fn main() {
 
     let waker = Waker::default();
     let show_flag = Arc::new(AtomicBool::new(false));
+    let remote_quit_flag = Arc::new(AtomicBool::new(false));
     let is_screenshot = screenshot_path.is_some();
 
     // Single-instance guard via fastframe-instance (skip in screenshot capture mode)
@@ -131,12 +137,17 @@ fn main() {
             slot = slot.scoped(&scope);
         }
         let show_cb = Arc::clone(&show_flag);
+        let quit_cb = Arc::clone(&remote_quit_flag);
         let waker_cb = waker.clone();
         match slot.claim("show", move |req| {
             if req == "show" {
                 show_cb.store(true, Ordering::SeqCst);
                 waker_cb.wake();
                 Some("ok".to_owned())
+            } else if req == "quit" {
+                quit_cb.store(true, Ordering::SeqCst);
+                waker_cb.wake();
+                Some("quitting".to_owned())
             } else {
                 None
             }
@@ -154,6 +165,7 @@ fn main() {
         is_portable,
         waker.clone(),
         show_flag,
+        remote_quit_flag,
         start_hidden,
         is_screenshot,
     );
@@ -167,8 +179,8 @@ fn main() {
             viewport: egui::ViewportBuilder::default()
                 .with_title("OpenGhast")
                 .with_decorations(!fastframe_titlebar::enabled())
-                .with_inner_size([820.0, 600.0])
-                .with_min_inner_size([700.0, 520.0])
+                .with_inner_size([840.0, 680.0])
+                .with_min_inner_size([720.0, 580.0])
                 .with_icon(icons::viewport_icon()),
             ..Default::default()
         };

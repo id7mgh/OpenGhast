@@ -159,10 +159,12 @@ pub struct AppConfig {
     pub manual_mtu_value: u32,
     #[serde(default)]
     pub install_prompt_seen: bool,
+    #[serde(default)]
+    pub dismissed_install_fingerprint: Option<String>,
 }
 
 fn default_schema_version() -> u32 {
-    2
+    3
 }
 fn default_look() -> String {
     "fastframe".to_owned()
@@ -174,7 +176,7 @@ fn default_manual_mtu() -> u32 {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            schema_version: 2,
+            schema_version: 3,
             settings: NetworkSettings::default(),
             running: false,
             last_run_settings: None,
@@ -187,6 +189,7 @@ impl Default for AppConfig {
             apply_on_startup: true,
             manual_mtu_value: 1500,
             install_prompt_seen: false,
+            dismissed_install_fingerprint: None,
         }
     }
 }
@@ -199,6 +202,12 @@ impl AppConfig {
                 cfg.settings.normalize();
                 if cfg.settings.mtu >= 576 {
                     cfg.manual_mtu_value = cfg.settings.mtu;
+                }
+                if cfg.schema_version < 3 {
+                    cfg.show_tray_icon = true;
+                    cfg.close_to_tray = true;
+                    cfg.schema_version = 3;
+                    let _ = cfg.save(config_dir);
                 }
                 return cfg;
             }

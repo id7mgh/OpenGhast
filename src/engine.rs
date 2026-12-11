@@ -264,9 +264,24 @@ fn find_nic_class_subkey(guid: &str) -> (Option<String>, bool) {
     (None, false)
 }
 
+#[derive(Debug, Clone)]
+pub struct MtuProbeOutcome {
+    pub mtu: u32,
+    pub host: String,
+    pub rtt_ms: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IcmpProbe {
+    Ok(u32),
+    TooBig,
+    Lost,
+}
+
 /// Pure Win32 ICMP Path MTU Discovery (`IcmpCreateFile` + `IcmpSendEcho` with DF bit set).
-/// Returns optimal full IPv4 MTU in `576..=1500`.
-pub fn discover_max_path_mtu() -> Option<u32> {
+/// Rotates across multiple anycast targets to avoid ICMP rate-limiting, distinguishes
+/// `IP_PACKET_TOO_BIG` from transient timeouts, and tests common MTU tiers first.
+pub fn discover_max_path_mtu_detailed() -> Option<MtuProbeOutcome> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::NetworkManagement::IpHelper::{
         ICMP_ECHO_REPLY, IP_OPTION_INFORMATION, IcmpCloseHandle, IcmpCreateFile, IcmpSendEcho,
@@ -274,22 +289,25 @@ pub fn discover_max_path_mtu() -> Option<u32> {
 
     const IP_FLAG_DF: u8 = 0x02;
     const IP_SUCCESS: u32 = 0;
+    const IP_PACKET_TOO_BIG: u32 = 11009;
+    const IP_BUF_TOO_SMALL: u32 = 11001;
 
     let handle = unsafe { IcmpCreateFile() };
     if handle.is_null() || handle == INVALID_HANDLE_VALUE {
         return None;
     }
 
-    // Probe targets in network byte order: 1.1.1.1, 8.8.8.8, 9.9.9.9
-    let targets: [u32; 3] = [
-        u32::from_ne_bytes([1, 1, 1, 1]),
-        u32::from_ne_bytes([8, 8, 8, 8]),
-        u32::from_ne_bytes([9, 9, 9, 9]),
+    let all_targets: [([u8; 4], &str); 4] = [
+        ([1, 1, 1, 1], "1.1.1.1"),
+        ([8, 8, 8, 8], "8.8.8.8"),
+        ([9, 9, 9, 9], "9.9.9.9"),
+        ([208, 67, 222, 222], "208.67.222.222"),
     ];
 
-    let ping_df = |dest: u32, payload_len: usize, df: bool| -> bool {
+    let ping_once = |dest: u32, payload_len: usize, df: bool, timeout_ms: u32| -> IcmpProbe {
         let payload = vec![0x61u8; payload_len];
-        let mut reply_buf = vec![0u8; std::mem::size_of::<ICMP_ECHO_REPLY>() + payload_len + 64];
+        let mut reply_buf =
+            vec![0u8; std::mem::size_of::<ICMP_ECHO_REPLY>() + payload_len + 128];
         let opts = IP_OPTION_INFORMATION {
             Ttl: 64,
             Tos: 0,
@@ -306,34 +324,108 @@ pub fn discover_max_path_mtu() -> Option<u32> {
                 &opts,
                 reply_buf.as_mut_ptr() as *mut _,
                 reply_buf.len() as u32,
-                800,
+                timeout_ms,
             )
         };
         if n == 0 {
-            return false;
+            let err = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            if err == IP_PACKET_TOO_BIG || err == IP_BUF_TOO_SMALL {
+                return IcmpProbe::TooBig;
+            }
+            return IcmpProbe::Lost;
         }
         let reply = unsafe { &*(reply_buf.as_ptr() as *const ICMP_ECHO_REPLY) };
-        reply.Status == IP_SUCCESS
+        if reply.Status == IP_SUCCESS {
+            IcmpProbe::Ok(reply.RoundTripTime)
+        } else if reply.Status == IP_PACKET_TOO_BIG || reply.Status == IP_BUF_TOO_SMALL {
+            IcmpProbe::TooBig
+        } else {
+            IcmpProbe::Lost
+        }
     };
 
-    let target = targets.into_iter().find(|&ip| ping_df(ip, 32, false));
-    let Some(dest) = target else {
+    // Collect all reachable targets so probes rotate across hosts without triggering rate limits.
+    let mut reachable: Vec<(u32, &str, u32)> = Vec::new();
+    for (octets, label) in all_targets {
+        let ip = u32::from_ne_bytes(octets);
+        if let IcmpProbe::Ok(rtt) = ping_once(ip, 32, false, 650) {
+            reachable.push((ip, label, rtt));
+        }
+    }
+    if reachable.is_empty() {
         unsafe { IcmpCloseHandle(handle) };
         return None;
+    }
+    // Prefer lowest-RTT host first.
+    reachable.sort_by_key(|t| t.2);
+
+    let mut rr_idx = 0usize;
+    let mut last_host = reachable[0].1;
+    let mut last_rtt = reachable[0].2;
+
+    let mut probe_df = |payload_len: usize| -> bool {
+        let attempts = reachable.len().min(3).max(2);
+        for attempt in 0..attempts {
+            let (ip, label, _) = reachable[rr_idx % reachable.len()];
+            rr_idx = rr_idx.wrapping_add(1);
+            match ping_once(ip, payload_len, true, 750) {
+                IcmpProbe::Ok(rtt) => {
+                    last_host = label;
+                    last_rtt = rtt;
+                    return true;
+                }
+                IcmpProbe::TooBig => {
+                    return false;
+                }
+                IcmpProbe::Lost => {
+                    if attempt + 1 < attempts {
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                }
+            }
+        }
+        false
     };
 
-    // Fast path: full Ethernet 1500 MTU (1472 payload + 28 IP/ICMP headers).
-    if ping_df(dest, 1472, true) {
+    // Respect current NIC ceiling if lower than 1500, otherwise probe full 1500 Ethernet MTU.
+    let nic_ceiling = discover_primary_nic()
+        .map(|n| n.mtu.clamp(576, 1500))
+        .unwrap_or(1500);
+    let max_payload = (nic_ceiling.saturating_sub(28)) as usize;
+
+    // Fast path 1: Full Ethernet/Fiber MTU (typically 1500 -> 1472 payload).
+    if probe_df(max_payload) {
         unsafe { IcmpCloseHandle(handle) };
-        return Some(1500);
+        return Some(MtuProbeOutcome {
+            mtu: nic_ceiling,
+            host: last_host.to_owned(),
+            rtt_ms: last_rtt,
+        });
     }
 
-    let mut low = 548usize; // 576 - 28
-    let mut high = 1471usize;
+    // Fast path 2: Narrow binary search bounds via common real-world MTU tiers
+    // (1492 PPPoE, 1480 DSL/LTE, 1452, 1420 VPN/WireGuard).
+    let tiers: [usize; 4] = [1464, 1452, 1424, 1392];
+    let mut low = 548usize;
+    let mut high = max_payload.saturating_sub(1);
     let mut best = 548usize;
+
+    for &tier in &tiers {
+        if tier >= max_payload {
+            continue;
+        }
+        if probe_df(tier) {
+            best = tier;
+            low = tier + 1;
+            break;
+        } else {
+            high = tier.saturating_sub(1);
+        }
+    }
+
     while low <= high {
-        let mid = (low + high) / 2;
-        if ping_df(dest, mid, true) {
+        let mid = low + (high - low) / 2;
+        if probe_df(mid) {
             best = mid;
             low = mid + 1;
         } else {
@@ -344,8 +436,22 @@ pub fn discover_max_path_mtu() -> Option<u32> {
         }
     }
 
+    // Confirm final candidate once to rule out transient drops.
+    if best > 548 && !probe_df(best) {
+        best = best.saturating_sub(8).max(548);
+    }
+
     unsafe { IcmpCloseHandle(handle) };
-    Some(((best + 28) as u32).clamp(576, 1500))
+    Some(MtuProbeOutcome {
+        mtu: ((best + 28) as u32).clamp(576, 1500),
+        host: last_host.to_owned(),
+        rtt_ms: last_rtt,
+    })
+}
+
+/// Pure Win32 ICMP Path MTU Discovery returning optimal full IPv4 MTU in `576..=1500`.
+pub fn discover_max_path_mtu() -> Option<u32> {
+    discover_max_path_mtu_detailed().map(|o| o.mtu)
 }
 
 /// Checks if applying `settings` will require restarting the primary network adapter.
