@@ -99,7 +99,10 @@ pub struct OpenGhastApp {
     rename_preset_buf: String,
 
     // Confirmation modals
+    show_disclaimer: bool,
     show_first_run_install: bool,
+    install_dir_input: String,
+    install_desktop_shortcut: bool,
     confirm_adapter_restart: Option<PendingAction>,
     confirm_restore_defaults: bool,
 
@@ -178,6 +181,12 @@ impl OpenGhastApp {
             });
         }
 
+        let show_disclaimer = !is_screenshot_mode && !auto_apply && !cfg.disclaimer_accepted;
+        let install_dir_input = install::installed_dir()
+            .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\OpenGhast"))
+            .to_string_lossy()
+            .into_owned();
+
         // Always ask Install/Portable (or Update/Uninstall) whenever running a newly downloaded exe
         // outside the install directory that has not been dismissed yet.
         let show_first_run_install = !is_screenshot_mode
@@ -212,7 +221,10 @@ impl OpenGhastApp {
             new_preset_name: String::new(),
             rename_preset_id: None,
             rename_preset_buf: String::new(),
+            show_disclaimer,
             show_first_run_install,
+            install_dir_input,
+            install_desktop_shortcut: true,
             confirm_adapter_restart: None,
             confirm_restore_defaults: false,
             themes,
@@ -620,28 +632,6 @@ impl OpenGhastApp {
         resp.on_hover_text(tip);
     }
 
-    fn slider_range_hint(ui: &mut egui::Ui, width: f32, low_label: &str, high_label: &str) {
-        let t = tokens(ui.ctx());
-        ui.allocate_ui_with_layout(
-            egui::vec2(width, 16.0),
-            egui::Layout::left_to_right(egui::Align::Center),
-            |ui| {
-                ui.label(
-                    egui::RichText::new(low_label)
-                        .size(11.5)
-                        .color(t.muted_foreground),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.label(
-                        egui::RichText::new(high_label)
-                            .size(11.5)
-                            .color(t.muted_foreground),
-                    );
-                });
-            },
-        );
-    }
-
     fn draw_caption_buttons(&self, ui: &mut egui::Ui, header_rect: egui::Rect) {
         let ctx = ui.ctx().clone();
         let t = tokens(&ctx);
@@ -1016,8 +1006,7 @@ impl OpenGhastApp {
                                 if let Some(dl) = info.download_url {
                                     self.spawn_download_update(dl);
                                 } else {
-                                    ui.ctx()
-                                        .open_url(egui::OpenUrl::new_tab(&info.release_url));
+                                    install::open_url_in_browser(&info.release_url);
                                 }
                             }
                         }
@@ -1049,7 +1038,7 @@ impl OpenGhastApp {
                     );
                     Self::info_icon(
                         ui,
-                        "Enables TCPNoDelay, optimizes DNS lookup cache/priority, flushes DNS, and boosts BITS host priority.",
+                        "Boosts BITS service host priority while running for smoother packet handling.",
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1063,15 +1052,16 @@ impl OpenGhastApp {
 
                 // Latency
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     ui.horizontal(|ui| {
+                        ui.set_width(col_w);
                         ui.label(
                             egui::RichText::new("Latency")
                                 .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                         );
                         Self::info_icon(
                             ui,
-                            "TCP ACK batch size (TcpAckFrequency). 1 = lowest (immediate ACK), 255 = highest (batched).",
+                            "TCP ACK frequency (TcpAckFrequency). 1 = fastest (immediate ACK), 255 = slowest (batched).",
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
@@ -1082,32 +1072,27 @@ impl OpenGhastApp {
                         });
                     });
                     let mut lat = self.cfg.settings.latency as f32;
-                    if ui
+                    let lat_resp = ui
                         .add(Slider::new(&mut lat, 1.0..=255.0).step(1.0).length(col_w))
-                        .changed()
-                    {
+                        .on_hover_text("1 = fastest (immediate ACK), 255 = slowest (batched)");
+                    if lat_resp.changed() {
                         self.cfg.settings.latency = (lat.round() as u32).clamp(1, 255);
                         changed = true;
                     }
-                    Self::slider_range_hint(
-                        ui,
-                        col_w,
-                        "1: Lowest (Immediate)",
-                        "255: Highest (Batched)",
-                    );
                 });
 
                 // Responsiveness
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     ui.horizontal(|ui| {
+                        ui.set_width(col_w);
                         ui.label(
                             egui::RichText::new("Responsiveness")
                                 .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                         );
                         Self::info_icon(
                             ui,
-                            "Caps outgoing game QoS bandwidth. 1% = strictest cap, 99% = lightest cap, 100% = no limit.",
+                            "Outgoing game QoS bandwidth limit. 1 = strictest cap (100 Mbps), 100 = No Limit.",
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let lbl = if self.cfg.settings.responsiveness >= 100 {
@@ -1119,19 +1104,13 @@ impl OpenGhastApp {
                         });
                     });
                     let mut resp = self.cfg.settings.responsiveness as f32;
-                    if ui
+                    let resp_r = ui
                         .add(Slider::new(&mut resp, 1.0..=100.0).step(1.0).length(col_w))
-                        .changed()
-                    {
+                        .on_hover_text("1% = strictest cap, 100% = No Limit");
+                    if resp_r.changed() {
                         self.cfg.settings.responsiveness = (resp.round() as u32).clamp(1, 100);
                         changed = true;
                     }
-                    Self::slider_range_hint(
-                        ui,
-                        col_w,
-                        "1%: Strict Cap",
-                        "100%: No Limit",
-                    );
                 });
 
                 // Tuning & Type side-by-side
@@ -1254,35 +1233,6 @@ impl OpenGhastApp {
                         );
                     });
                 }
-
-                // Clickable GitHub link icon matching current dark/light theme
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let ctx = ui.ctx().clone();
-                        let (rect, resp) =
-                            ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
-                        let resp = resp
-                            .on_hover_cursor(egui::CursorIcon::PointingHand)
-                            .on_hover_text("Open OpenGhast on GitHub");
-                        let hov = ctx.animate_bool_with_time(
-                            resp.id.with("gh_h"),
-                            resp.hovered(),
-                            0.12,
-                        );
-                        if hov > 0.01 {
-                            ui.painter()
-                                .rect_filled(rect, 7.0, t.muted.gamma_multiply(0.85 * hov));
-                        }
-                        let tint = blend_color(t.muted_foreground, t.foreground, hov);
-                        let img_rect =
-                            egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
-                        UiIcon::Github.image(tint, 18.0).paint_at(ui, img_rect);
-                        if resp.clicked() {
-                            ctx.open_url(egui::OpenUrl::new_tab(REPO_URL));
-                        }
-                    });
-                });
             });
 
         if changed {
@@ -1568,26 +1518,40 @@ impl OpenGhastApp {
                 ui.set_width(col_w);
                 ui.spacing_mut().item_spacing.y = 15.0;
 
-                // MTU Size: Auto uses Windows Path MTU Discovery automatically (no extra checks);
+                // MTU Size: Auto picks the best packet size automatically (recommended);
                 // Manual lets you drag (1400..=1500) or type a value (576..=1500) directly.
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("MTU Size")
-                                .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
-                        );
-                        Self::info_icon(
-                            ui,
-                            "Maximum Transmission Unit. Auto lets Windows Path MTU Discovery handle sizing automatically. Manual forces a specific value.",
-                        );
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(col_w, 32.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| {
+                            ui.label(
+                                egui::RichText::new("MTU Size")
+                                    .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
+                            );
+                            Self::info_icon(
+                                ui,
+                                "Packet size limit. Auto is recommended for most connections. Manual lets you pick 1400-1500 or type 576-1500.",
+                            );
+                            let last_w = ui.ctx().data(|d| {
+                                d.get_temp::<f32>(egui::Id::new("mtu_seg_w")).unwrap_or(116.0)
+                            });
+                            let pad = (ui.available_width() - last_w).max(8.0);
+                            ui.add_space(pad);
                             let mut is_auto = self.cfg.settings.mtu == 0;
                             let r = ui.add(
                                 Picker::new("mtu_mode_pick", &mut is_auto)
                                     .style(&picker_styles::Segmented)
                                     .items([(true, "Auto"), (false, "Manual")]),
                             );
+                            let w = r.rect.width();
+                            if (w - last_w).abs() > 0.5 && w > 20.0 {
+                                ui.ctx().data_mut(|d| {
+                                    d.insert_temp(egui::Id::new("mtu_seg_w"), w);
+                                });
+                                ui.ctx().request_repaint();
+                            }
                             if r.changed() {
                                 if is_auto {
                                     self.cfg.settings.mtu = 0;
@@ -1598,20 +1562,20 @@ impl OpenGhastApp {
                                 }
                                 changed = true;
                             }
-                        });
-                    });
+                        },
+                    );
 
                     if self.cfg.settings.mtu != 0 {
                         ui.horizontal(|ui| {
                             let mut mtu_f = (self.cfg.settings.mtu as f32).clamp(1400.0, 1500.0);
-                            if ui
+                            let mtu_r = ui
                                 .add(
                                     Slider::new(&mut mtu_f, 1400.0..=1500.0)
                                         .step(1.0)
                                         .length((col_w - 154.0).max(150.0)),
                                 )
-                                .changed()
-                            {
+                                .on_hover_text("1400 = smaller packets, 1500 = standard Ethernet MTU");
+                            if mtu_r.changed() {
                                 let v = (mtu_f.round() as u32).clamp(576, 1500);
                                 self.cfg.settings.mtu = v;
                                 self.cfg.manual_mtu_value = v;
@@ -1659,25 +1623,22 @@ impl OpenGhastApp {
                                 self.spawn_mtu_detect();
                             }
                         });
-                        Self::slider_range_hint(
-                            ui,
-                            (col_w - 154.0).max(150.0),
-                            "1400 (Smaller)",
-                            "1500 (Standard)",
-                        );
                     } else {
                         ui.label(
-                            egui::RichText::new("Automatic (Windows Path MTU Discovery)")
-                                .size(12.5)
-                                .color(t.muted_foreground),
+                            egui::RichText::new(
+                                "Recommended: automatically uses the best packet size for your connection.",
+                            )
+                            .size(12.5)
+                            .color(t.muted_foreground),
                         );
                     }
                 });
 
                 // Packets Delay
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     ui.horizontal(|ui| {
+                        ui.set_width(col_w);
                         ui.label(
                             egui::RichText::new("Packets Delay")
                                 .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
@@ -1695,27 +1656,27 @@ impl OpenGhastApp {
                         });
                     });
                     let mut pd = self.cfg.settings.packets_delay as f32;
-                    if ui
+                    let pd_r = ui
                         .add(Slider::new(&mut pd, 0.0..=6.0).step(1.0).length(col_w))
-                        .changed()
-                    {
+                        .on_hover_text("0 = fastest (no delay), 6 = slowest");
+                    if pd_r.changed() {
                         self.cfg.settings.packets_delay = (pd.round() as u32).clamp(0, 6);
                         changed = true;
                     }
-                    Self::slider_range_hint(ui, col_w, "0: Fastest (Off)", "6: Slowest");
                 });
 
                 // Network Priority
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.spacing_mut().item_spacing.y = 6.0;
                     ui.horizontal(|ui| {
+                        ui.set_width(col_w);
                         ui.label(
                             egui::RichText::new("Network Priority")
                                 .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                         );
                         Self::info_icon(
                             ui,
-                            "Adjusts Windows Multimedia SystemResponsiveness share. 0 = fastest, 100 = slowest.",
+                            "Windows multimedia share (SystemResponsiveness). 0 = highest priority, 100 = lowest priority.",
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
@@ -1729,14 +1690,13 @@ impl OpenGhastApp {
                         });
                     });
                     let mut np = self.cfg.settings.network_priority as f32;
-                    if ui
+                    let np_r = ui
                         .add(Slider::new(&mut np, 0.0..=100.0).step(1.0).length(col_w))
-                        .changed()
-                    {
+                        .on_hover_text("0 = highest priority, 100 = lowest priority");
+                    if np_r.changed() {
                         self.cfg.settings.network_priority = (np.round() as u32).clamp(0, 100);
                         changed = true;
                     }
-                    Self::slider_range_hint(ui, col_w, "0: Fastest", "100: Slowest");
                 });
 
                 // Congestion Provider
@@ -2086,37 +2046,7 @@ impl OpenGhastApp {
                                         } else {
                                             if ui.add(Button::primary("Install").small()).clicked()
                                             {
-                                                match install::install_to_pc(Some(&self.config_dir)) {
-                                                    Ok(dst) => {
-                                                        self.installed_on_pc = true;
-                                                        self.startup_enabled = true;
-                                                        self.cfg.launch_at_startup = true;
-                                                        self.cfg.install_prompt_seen = true;
-                                                        self.cfg.dismissed_install_fingerprint =
-                                                            Some(self.exe_fingerprint.clone());
-                                                        if let Some(dir) = dst.parent() {
-                                                            let _ = self.cfg.save(dir);
-                                                        }
-                                                        if !install::is_running_installed() {
-                                                            install::handoff_to_installed(&dst);
-                                                            self.quit_requested = true;
-                                                            ui.ctx().send_viewport_cmd(
-                                                                egui::ViewportCommand::Close,
-                                                            );
-                                                        } else {
-                                                            self.status_notice = Some((
-                                                                false,
-                                                                format!(
-                                                                    "Installed to {}",
-                                                                    dst.display()
-                                                                ),
-                                                            ));
-                                                        }
-                                                    }
-                                                    Err(err) => {
-                                                        self.status_notice = Some((true, err));
-                                                    }
-                                                }
+                                                self.show_first_run_install = true;
                                             }
                                             if !self.is_portable
                                                 && ui.add(Button::new("Portable").small()).clicked()
@@ -2149,6 +2079,38 @@ impl OpenGhastApp {
                                         .size(13.5)
                                         .color(t.muted_foreground),
                                 );
+                                ui.add_space(4.0);
+                                {
+                                    let ctx = ui.ctx().clone();
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(26.0, 26.0),
+                                        egui::Sense::click(),
+                                    );
+                                    let resp = resp
+                                        .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text("Open OpenGhast on GitHub");
+                                    let hov = ctx.animate_bool_with_time(
+                                        resp.id.with("gh_cfg_h"),
+                                        resp.hovered(),
+                                        0.12,
+                                    );
+                                    if hov > 0.01 {
+                                        ui.painter().rect_filled(
+                                            rect,
+                                            6.0,
+                                            t.muted.gamma_multiply(0.85 * hov),
+                                        );
+                                    }
+                                    let tint = blend_color(t.muted_foreground, t.foreground, hov);
+                                    let img_rect = egui::Rect::from_center_size(
+                                        rect.center(),
+                                        egui::vec2(16.0, 16.0),
+                                    );
+                                    UiIcon::Github.image(tint, 16.0).paint_at(ui, img_rect);
+                                    if resp.clicked() {
+                                        install::open_url_in_browser(REPO_URL);
+                                    }
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -2177,9 +2139,7 @@ impl OpenGhastApp {
                                                     .add(Button::primary("Open Release").small())
                                                     .clicked()
                                                 {
-                                                    ui.ctx().open_url(egui::OpenUrl::new_tab(
-                                                        &info.release_url,
-                                                    ));
+                                                    install::open_url_in_browser(&info.release_url);
                                                 }
                                             }
                                         }
@@ -2195,18 +2155,97 @@ impl OpenGhastApp {
     }
 
     fn draw_dialogs(&mut self, ctx: &egui::Context) {
-        // First-time / downloaded-exe Install (or Update / Immediate Uninstall) popup
+        // 1. First-launch Safety Disclaimer (shown once before using OpenGhast)
+        let mut disclaimer_action: Option<&str> = None;
+        let mut show_disc = self.show_disclaimer;
+        if show_disc {
+            let t = tokens(ctx);
+            Dialog::new("first_run_disclaimer_dlg")
+                .title("Safety Disclaimer")
+                .description("Please read before using OpenGhast:")
+                .footer(|ui| {
+                    if ui.add(Button::primary("Accept and Continue")).clicked() {
+                        disclaimer_action = Some("accept");
+                        ui.close();
+                    }
+                    if ui.add(Button::ghost("Exit Program")).clicked() {
+                        disclaimer_action = Some("exit");
+                        ui.close();
+                    }
+                })
+                .show(ctx, &mut show_disc, |ui| {
+                    ui.spacing_mut().item_spacing.y = 10.0;
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            egui::RichText::new("1. Everything is \"use at your own risk\".")
+                                .font(fastframe_fonts::Weight::Medium.font_id(13.5)),
+                        );
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 4.0;
+                            ui.label("We are");
+                            ui.label(
+                                egui::RichText::new("NOT LIABLE")
+                                    .font(fastframe_fonts::Weight::SemiBold.font_id(13.5))
+                                    .color(t.danger.background),
+                            );
+                            ui.label("if you damage your system in any way");
+                        });
+                        ui.label(
+                            egui::RichText::new("(ex. not following the disclaimers carefully).")
+                                .size(12.5)
+                                .color(t.muted_foreground),
+                        );
+                    });
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 3.0;
+                        ui.label(
+                            egui::RichText::new(
+                                "2. An automatic restore backup is generated before any changes.",
+                            )
+                            .font(fastframe_fonts::Weight::Medium.font_id(13.5)),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "You can click Stop at any time to revert your network settings.",
+                            )
+                            .size(12.5)
+                            .color(t.muted_foreground),
+                        );
+                    });
+                });
+            match disclaimer_action {
+                Some("accept") => {
+                    self.show_disclaimer = false;
+                    self.cfg.disclaimer_accepted = true;
+                    self.save_cfg();
+                }
+                Some("exit") => {
+                    self.show_disclaimer = false;
+                    self.quit_requested = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    return;
+                }
+                _ => {
+                    // Keep disclaimer open until the user accepts or exits.
+                    self.show_disclaimer = true;
+                }
+            }
+            return;
+        }
+
+        // 2. First-time / Setup Install (with custom install folder & optional Desktop shortcut)
         let mut choice: Option<&str> = None;
         let already_installed = self.installed_on_pc;
         let dlg_title = if already_installed {
             "OpenGhast Setup"
         } else {
-            "Install OpenGhast?"
+            "Install OpenGhast"
         };
         let dlg_desc = if already_installed {
-            "OpenGhast is already installed in Program Files. Update your installation or uninstall it right away."
+            "OpenGhast is already installed. Update your installation or uninstall it right away."
         } else {
-            "Install OpenGhast to Program Files with Start Menu shortcuts, startup, and an uninstaller, or use it in portable mode."
+            "Choose where to install OpenGhast, or run it in portable mode."
         };
         Dialog::new("first_run_install_dlg")
             .title(dlg_title)
@@ -2240,30 +2279,82 @@ impl OpenGhastApp {
                     }
                 }
             })
-            .show(ctx, &mut self.show_first_run_install, |_| {});
+            .show(ctx, &mut self.show_first_run_install, |ui| {
+                ui.spacing_mut().item_spacing.y = 10.0;
+                ui.vertical(|ui| {
+                    ui.spacing_mut().item_spacing.y = 5.0;
+                    ui.label(
+                        egui::RichText::new("Install Location")
+                            .font(fastframe_fonts::Weight::Medium.font_id(13.0)),
+                    );
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            Input::new(&mut self.install_dir_input)
+                                .placeholder(r"C:\Program Files\OpenGhast")
+                                .width(275.0)
+                                .small(),
+                        );
+                        if ui.add(Button::new("Browse").small()).clicked() {
+                            let start_dir = PathBuf::from(self.install_dir_input.trim());
+                            let mut dlg = rfd::FileDialog::new().set_title("Choose Install Folder");
+                            if start_dir.is_dir() {
+                                dlg = dlg.set_directory(&start_dir);
+                            }
+                            if let Some(mut picked) = dlg.pick_folder() {
+                                let ends_with_og = picked
+                                    .file_name()
+                                    .and_then(|n| n.to_str())
+                                    .is_some_and(|n| n.eq_ignore_ascii_case("OpenGhast"));
+                                if !ends_with_og {
+                                    picked = picked.join("OpenGhast");
+                                }
+                                self.install_dir_input = picked.to_string_lossy().into_owned();
+                            }
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Create Desktop shortcut");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.add(Toggle::without_label(&mut self.install_desktop_shortcut));
+                    });
+                });
+            });
         if let Some(act) = choice {
             self.cfg.install_prompt_seen = true;
             self.cfg.dismissed_install_fingerprint = Some(self.exe_fingerprint.clone());
             match act {
-                "install" => match install::install_to_pc(Some(&self.config_dir)) {
-                    Ok(dst) => {
-                        self.installed_on_pc = true;
-                        self.startup_enabled = true;
-                        self.cfg.launch_at_startup = true;
-                        if let Some(dir) = dst.parent() {
-                            let _ = self.cfg.save(dir);
+                "install" => {
+                    let chosen = PathBuf::from(self.install_dir_input.trim());
+                    let target_opt = if chosen.as_os_str().is_empty() {
+                        None
+                    } else {
+                        Some(chosen.as_path())
+                    };
+                    match install::install_to_pc(
+                        target_opt,
+                        self.install_desktop_shortcut,
+                        Some(&self.config_dir),
+                    ) {
+                        Ok(dst) => {
+                            self.installed_on_pc = true;
+                            self.startup_enabled = true;
+                            self.cfg.launch_at_startup = true;
+                            if let Some(dir) = dst.parent() {
+                                let _ = self.cfg.save(dir);
+                            }
+                            if !install::is_running_installed() {
+                                install::handoff_to_installed(&dst);
+                                self.quit_requested = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            } else {
+                                self.status_notice =
+                                    Some((false, format!("Installed to {}", dst.display())));
+                            }
                         }
-                        if !install::is_running_installed() {
-                            install::handoff_to_installed(&dst);
-                            self.quit_requested = true;
-                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
-                        } else {
-                            self.status_notice =
-                                Some((false, format!("Installed to {}", dst.display())));
-                        }
+                        Err(err) => self.status_notice = Some((true, err)),
                     }
-                    Err(err) => self.status_notice = Some((true, err)),
-                },
+                }
                 "uninstall" => {
                     let _ = install::uninstall_from_pc(&self.state_dir);
                     self.installed_on_pc = false;

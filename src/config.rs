@@ -161,6 +161,8 @@ pub struct AppConfig {
     pub install_prompt_seen: bool,
     #[serde(default)]
     pub dismissed_install_fingerprint: Option<String>,
+    #[serde(default)]
+    pub disclaimer_accepted: bool,
 }
 
 fn default_schema_version() -> u32 {
@@ -190,6 +192,7 @@ impl Default for AppConfig {
             manual_mtu_value: 1500,
             install_prompt_seen: false,
             dismissed_install_fingerprint: None,
+            disclaimer_accepted: false,
         }
     }
 }

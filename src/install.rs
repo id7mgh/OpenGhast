@@ -25,11 +25,37 @@ fn run_hidden(program: &str, args: &[&str]) -> i32 {
         .unwrap_or(-1)
 }
 
+pub fn open_url_in_browser(url: &str) {
+    let _ = Command::new("explorer.exe").arg(url).spawn();
+}
+
 pub fn default_install_dir() -> Option<PathBuf> {
     let pf = std::env::var_os("ProgramFiles")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
     Some(pf.join("OpenGhast"))
+}
+
+pub fn registered_install_dir() -> Option<PathBuf> {
+    for root in [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER] {
+        let hive = RegKey::predef(root);
+        if let Ok(key) = hive.open_subkey(UNINSTALL_KEY) {
+            if let Ok(loc) = key.get_value::<String, _>("InstallLocation") {
+                let trimmed = loc.trim();
+                if !trimmed.is_empty() {
+                    let path = PathBuf::from(trimmed);
+                    if path.join("OpenGhast.exe").is_file() {
+                        return Some(path);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn installed_dir() -> Option<PathBuf> {
+    registered_install_dir().or_else(default_install_dir)
 }
 
 pub fn legacy_local_install_dir() -> Option<PathBuf> {
@@ -48,7 +74,7 @@ pub fn legacy_appdata_config_dir() -> Option<PathBuf> {
 }
 
 pub fn installed_exe_path() -> Option<PathBuf> {
-    Some(default_install_dir()?.join("OpenGhast.exe"))
+    Some(installed_dir()?.join("OpenGhast.exe"))
 }
 
 pub fn is_portable_here() -> bool {
@@ -222,12 +248,20 @@ pub fn stop_other_instances() {
     unsafe { CloseHandle(snap) };
 }
 
-/// Installs OpenGhast as a normal Windows application in `C:\Program Files\OpenGhast`,
-/// migrates existing config/presets into `Program Files\OpenGhast`, creates Start Menu & Desktop
-/// shortcuts, registers Add/Remove Programs (HKLM), and enables startup registration.
-pub fn install_to_pc(current_config_dir: Option<&Path>) -> Result<PathBuf, String> {
+/// Installs OpenGhast to the chosen directory (defaults to `C:\Program Files\OpenGhast`),
+/// migrates existing config/presets there, creates Start Menu (and optional Desktop) shortcuts,
+/// registers Add/Remove Programs (HKLM), and enables startup registration.
+pub fn install_to_pc(
+    target_dir: Option<&Path>,
+    create_desktop_shortcut: bool,
+    current_config_dir: Option<&Path>,
+) -> Result<PathBuf, String> {
     let src = std::env::current_exe().map_err(|e| format!("Cannot resolve exe: {e}"))?;
-    let dir = default_install_dir().ok_or_else(|| "ProgramFiles unavailable".to_owned())?;
+    let dir = target_dir
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(PathBuf::from)
+        .or_else(default_install_dir)
+        .ok_or_else(|| "ProgramFiles unavailable".to_owned())?;
     fs::create_dir_all(&dir).map_err(|e| format!("Cannot create install dir (run as Admin): {e}"))?;
     let dst = dir.join("OpenGhast.exe");
 
@@ -309,9 +343,11 @@ pub fn install_to_pc(current_config_dir: Option<&Path>) -> Result<PathBuf, Strin
             let _ = create_shortcut_vbs(&start_menu, &dst, &dir);
         }
     }
-    if let Some(profile) = std::env::var_os("USERPROFILE") {
-        let desktop = PathBuf::from(profile).join(r"Desktop\OpenGhast.lnk");
-        let _ = create_shortcut_vbs(&desktop, &dst, &dir);
+    if create_desktop_shortcut {
+        if let Some(profile) = std::env::var_os("USERPROFILE") {
+            let desktop = PathBuf::from(profile).join(r"Desktop\OpenGhast.lnk");
+            let _ = create_shortcut_vbs(&desktop, &dst, &dir);
+        }
     }
 
     // Register Windows Settings -> Apps / Add or Remove Programs entry (HKLM preferred like normal apps).
@@ -392,13 +428,24 @@ pub fn uninstall_from_pc(state_dir: &Path) -> Result<(), String> {
         let _ = fs::remove_file(PathBuf::from(profile).join(r"Desktop\OpenGhast.lnk"));
     }
 
+    let reg_dir = registered_install_dir();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let _ = hklm.delete_subkey_all(UNINSTALL_KEY);
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let _ = hkcu.delete_subkey_all(UNINSTALL_KEY);
 
-    for maybe_dir in [default_install_dir(), legacy_local_install_dir()] {
-        let Some(dir) = maybe_dir else { continue };
+    let mut dirs_to_clean: Vec<PathBuf> = Vec::new();
+    for maybe_dir in [reg_dir, default_install_dir(), legacy_local_install_dir()] {
+        if let Some(d) = maybe_dir {
+            if !dirs_to_clean
+                .iter()
+                .any(|x| x.to_string_lossy().eq_ignore_ascii_case(&d.to_string_lossy()))
+            {
+                dirs_to_clean.push(d);
+            }
+        }
+    }
+    for dir in dirs_to_clean {
         if !dir.exists() {
             continue;
         }

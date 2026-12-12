@@ -32,14 +32,14 @@ fn resolve_dirs() -> (PathBuf, PathBuf, bool) {
         .unwrap_or_else(|| PathBuf::from("."));
 
     if install::is_running_installed() {
-        let dir = install::default_install_dir().unwrap_or(exe_dir);
+        let dir = install::installed_dir().unwrap_or(exe_dir);
         return (dir.clone(), dir, false);
     }
     if install::is_portable_here() {
         return (exe_dir.clone(), exe_dir, true);
     }
     if install::is_installed_on_pc() {
-        if let Some(dir) = install::default_install_dir() {
+        if let Some(dir) = install::installed_dir() {
             return (dir.clone(), dir, false);
         }
     }
@@ -142,7 +142,7 @@ fn main() {
         return;
     }
     if is_install {
-        let _ = install::install_to_pc(Some(&config_dir));
+        let _ = install::install_to_pc(None, true, Some(&config_dir));
         return;
     }
     if is_uninstall {
