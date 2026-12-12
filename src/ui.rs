@@ -81,6 +81,8 @@ pub struct OpenGhastApp {
     busy: bool,
     busy_label: String,
     status_notice: Option<(bool, String)>,
+    status_notice_last: Option<String>,
+    status_notice_at: Option<Instant>,
     primary_nic: Option<NicInfo>,
     detected_mtu: Option<MtuProbeOutcome>,
     mtu_input: String,
@@ -207,6 +209,8 @@ impl OpenGhastApp {
             busy: false,
             busy_label: String::new(),
             status_notice: None,
+            status_notice_last: None,
+            status_notice_at: None,
             primary_nic,
             detected_mtu: None,
             mtu_input,
@@ -521,11 +525,9 @@ impl OpenGhastApp {
                     self.save_cfg();
                     self.sync_tray_labels();
                     let msg = if !out.notes.is_empty() {
-                        format!("Tweaks applied. {}", out.notes.join(" "))
-                    } else if out.adapter_restarted {
-                        "Tweaks applied. Adapter restarted.".to_owned()
+                        format!("Network tweaks applied. {}", out.notes.join(" "))
                     } else {
-                        "Tweaks applied.".to_owned()
+                        "Network tweaks applied.".to_owned()
                     };
                     self.status_notice = Some((false, msg));
                 }
@@ -540,7 +542,7 @@ impl OpenGhastApp {
                             self.save_cfg();
                             self.sync_tray_labels();
                             self.status_notice =
-                                Some((false, "Stopped. Tweaks restored.".to_owned()));
+                                Some((false, "Network tweaks restored.".to_owned()));
                         }
                         Err(err) => {
                             self.status_notice = Some((true, err));
@@ -956,6 +958,29 @@ impl OpenGhastApp {
                 }
 
                 ui.add_space(10.0);
+                // Auto-clear bottom-left status notices 5 seconds after completion.
+                if let Some((_, msg)) = &self.status_notice {
+                    if self.status_notice_last.as_deref() != Some(msg.as_str()) {
+                        self.status_notice_last = Some(msg.clone());
+                        self.status_notice_at = Some(Instant::now());
+                    }
+                    if !self.busy {
+                        if let Some(at) = self.status_notice_at {
+                            if at.elapsed().as_secs_f32() >= 5.0 {
+                                self.status_notice = None;
+                                self.status_notice_last = None;
+                                self.status_notice_at = None;
+                            } else {
+                                ui.ctx()
+                                    .request_repaint_after(std::time::Duration::from_millis(250));
+                            }
+                        }
+                    }
+                } else {
+                    self.status_notice_last = None;
+                    self.status_notice_at = None;
+                }
+
                 if let Some((is_err, msg)) = &self.status_notice {
                     let color = if *is_err {
                         t.danger.background
@@ -1534,9 +1559,10 @@ impl OpenGhastApp {
                                 ui,
                                 "Packet size limit. Auto is recommended for most connections. Manual lets you pick 1400-1500 or type 576-1500.",
                             );
-                            let last_w = ui.ctx().data(|d| {
-                                d.get_temp::<f32>(egui::Id::new("mtu_seg_w")).unwrap_or(116.0)
-                            });
+                            let seg_id = ui.scope_id().with("mtu_seg_w");
+                            let last_w = ui
+                                .ctx()
+                                .data(|d| d.get_temp::<f32>(seg_id).unwrap_or(116.0));
                             let pad = (ui.available_width() - last_w).max(8.0);
                             ui.add_space(pad);
                             let mut is_auto = self.cfg.settings.mtu == 0;
@@ -1548,7 +1574,7 @@ impl OpenGhastApp {
                             let w = r.rect.width();
                             if (w - last_w).abs() > 0.5 && w > 20.0 {
                                 ui.ctx().data_mut(|d| {
-                                    d.insert_temp(egui::Id::new("mtu_seg_w"), w);
+                                    d.insert_temp(seg_id, w);
                                 });
                                 ui.ctx().request_repaint();
                             }
@@ -1754,10 +1780,10 @@ impl OpenGhastApp {
                     });
                 });
 
-                // Adapter Power Saving
+                // Network Power Saving
                 ui.horizontal(|ui| {
                     ui.label(
-                        egui::RichText::new("Adapter Power Saving")
+                        egui::RichText::new("Network Power Saving")
                             .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                     );
                     Self::info_icon(
@@ -1807,15 +1833,28 @@ impl OpenGhastApp {
 
                         GroupBox::new().title("Startup & Tray").show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 10.0;
+                            let mode_chosen = self.installed_on_pc || self.is_portable;
+                            let can_apply_startup = mode_chosen && self.startup_enabled;
+
                             ui.horizontal(|ui| {
-                                ui.label("Launch at Startup");
+                                let lbl_color = if mode_chosen {
+                                    t.foreground
+                                } else {
+                                    t.muted_foreground
+                                };
+                                ui.label(egui::RichText::new("Launch at Startup").color(lbl_color));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .add(Toggle::without_label(&mut self.startup_enabled))
-                                            .changed()
-                                        {
+                                        let r = ui
+                                            .add_enabled(
+                                                mode_chosen,
+                                                Toggle::without_label(&mut self.startup_enabled),
+                                            )
+                                            .on_disabled_hover_text(
+                                                "Choose Install or Portable mode first.",
+                                            );
+                                        if r.changed() {
                                             match install::set_launch_at_startup(
                                                 self.startup_enabled,
                                             ) {
@@ -1835,16 +1874,28 @@ impl OpenGhastApp {
                             });
                             ui.separator();
                             ui.horizontal(|ui| {
-                                ui.label("Apply on Startup");
+                                let lbl_color = if can_apply_startup {
+                                    t.foreground
+                                } else {
+                                    t.muted_foreground
+                                };
+                                ui.label(egui::RichText::new("Apply on Startup").color(lbl_color));
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui
-                                            .add(Toggle::without_label(
-                                                &mut self.cfg.apply_on_startup,
-                                            ))
-                                            .changed()
-                                        {
+                                        let r = ui
+                                            .add_enabled(
+                                                can_apply_startup,
+                                                Toggle::without_label(
+                                                    &mut self.cfg.apply_on_startup,
+                                                ),
+                                            )
+                                            .on_disabled_hover_text(if !mode_chosen {
+                                                "Choose Install or Portable mode first."
+                                            } else {
+                                                "Enable Launch at Startup first."
+                                            });
+                                        if r.changed() {
                                             self.save_cfg();
                                         }
                                     },
@@ -1870,7 +1921,15 @@ impl OpenGhastApp {
                             });
                             ui.separator();
                             ui.horizontal(|ui| {
-                                ui.label("Minimize to Tray on Close");
+                                let lbl_color = if self.cfg.show_tray_icon {
+                                    t.foreground
+                                } else {
+                                    t.muted_foreground
+                                };
+                                ui.label(
+                                    egui::RichText::new("Minimize to Tray on Close")
+                                        .color(lbl_color),
+                                );
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -2231,6 +2290,7 @@ impl OpenGhastApp {
                     self.show_disclaimer = true;
                 }
             }
+            Self::draw_modal_drag_strip(ctx);
             return;
         }
 
@@ -2414,14 +2474,14 @@ impl OpenGhastApp {
             }
         }
 
-        // Network adapter restart confirmation modal
+        // Network tweaks reconnect confirmation modal
         if let Some(_pending) = self.confirm_adapter_restart {
             let mut open = true;
             let mut confirm = false;
             Dialog::new("nic_restart_dlg")
-                .title("Adapter Restart Required")
+                .title("Apply Network Tweaks")
                 .description(
-                    "Your network adapter will briefly disconnect (~2s) to apply MTU or power-saving changes.",
+                    "Your connection will briefly reconnect (~2s) to apply these network tweaks.",
                 )
                 .footer(|ui| {
                     if ui.add(Button::primary("Continue")).clicked() {
@@ -2446,7 +2506,7 @@ impl OpenGhastApp {
         Dialog::new("restore_defaults_dlg")
             .title("Restore Windows Settings")
             .description(
-                "Reverts TCP/IP, QoS, and adapter changes back to your captured Windows baseline.",
+                "Reverts TCP/IP, QoS, and network tweaks back to your captured Windows baseline.",
             )
             .footer(|ui| {
                 if ui.add(Button::destructive("Restore")).clicked() {
@@ -2461,6 +2521,32 @@ impl OpenGhastApp {
         if restore_confirmed {
             self.spawn_stop(true, false);
         }
+
+        if self.show_first_run_install
+            || self.show_create_preset
+            || self.rename_preset_id.is_some()
+            || self.confirm_adapter_restart.is_some()
+            || self.confirm_restore_defaults
+        {
+            Self::draw_modal_drag_strip(ctx);
+        }
+    }
+
+    fn draw_modal_drag_strip(ctx: &egui::Context) {
+        let drag_w = (ctx.content_rect().width() - 136.0).max(160.0);
+        let area = egui::Area::new(egui::Id::unique("modal_titlebar_drag"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(0.0, 0.0))
+            .show(ctx, |ui| {
+                let (_, resp) = ui.allocate_exact_size(
+                    egui::vec2(drag_w, HEADER_HEIGHT),
+                    egui::Sense::drag(),
+                );
+                if resp.drag_started_by(egui::PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+            });
+        ctx.move_to_top(area.response.layer_id);
     }
 }
 

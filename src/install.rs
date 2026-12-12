@@ -25,6 +25,60 @@ fn run_hidden(program: &str, args: &[&str]) -> i32 {
         .unwrap_or(-1)
 }
 
+fn ps_single_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+fn spawn_hidden_powershell(script: &str) -> std::io::Result<std::process::Child> {
+    Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-WindowStyle",
+            "Hidden",
+            "-Command",
+            script,
+        ])
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+}
+
+pub fn real_desktop_dir() -> Option<PathBuf> {
+    let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+    if let Ok(key) =
+        hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Shell Folders")
+    {
+        if let Ok(path) = key.get_value::<String, _>("Desktop") {
+            let trimmed = path.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Ok(key) =
+        hkcu.open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
+    {
+        if let Ok(raw) = key.get_value::<String, _>("Desktop") {
+            let expanded = if let Some(prof) = std::env::var_os("USERPROFILE") {
+                raw.replace("%USERPROFILE%", &prof.to_string_lossy())
+            } else {
+                raw
+            };
+            let trimmed = expanded.trim();
+            if !trimmed.is_empty() {
+                let p = PathBuf::from(trimmed);
+                if p.is_dir() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("Desktop"))
+}
+
 pub fn open_url_in_browser(url: &str) {
     let _ = Command::new("explorer.exe").arg(url).spawn();
 }
@@ -344,9 +398,11 @@ pub fn install_to_pc(
         }
     }
     if create_desktop_shortcut {
-        if let Some(profile) = std::env::var_os("USERPROFILE") {
-            let desktop = PathBuf::from(profile).join(r"Desktop\OpenGhast.lnk");
+        if let Some(desk_dir) = real_desktop_dir() {
+            let desktop = desk_dir.join("OpenGhast.lnk");
             let _ = create_shortcut_vbs(&desktop, &dst, &dir);
+        } else {
+            let _ = create_special_folder_shortcut_vbs("Desktop", "OpenGhast.lnk", &dst, &dir);
         }
     }
 
@@ -395,14 +451,17 @@ pub fn handoff_to_installed(installed_exe: &Path) {
     });
 
     if let (true, Some(src)) = (should_delete_src, cur) {
-        let src_str = src.to_string_lossy().into_owned();
-        let cmd = format!(
-            "for /L %i in (1,1,12) do (ping -n 2 127.0.0.1 >nul & del /f /q \"{src_str}\" >nul 2>&1 & if not exist \"{src_str}\" goto :done) & :done & start \"\" \"{installed_str}\""
+        let src_ps = ps_single_quote(&src.to_string_lossy());
+        let inst_ps = ps_single_quote(&installed_str);
+        let script = format!(
+            "Start-Sleep -Milliseconds 600; \
+             for ($i = 0; $i -lt 15; $i++) {{ \
+               try {{ if (Test-Path -LiteralPath '{src_ps}') {{ Remove-Item -LiteralPath '{src_ps}' -Force -ErrorAction Stop }}; break }} \
+               catch {{ Start-Sleep -Milliseconds 300 }} \
+             }}; \
+             Start-Process -FilePath '{inst_ps}'"
         );
-        let _ = Command::new("cmd.exe")
-            .args(["/d", "/c", &cmd])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        let _ = spawn_hidden_powershell(&script);
     } else {
         let _ = Command::new(installed_exe).spawn();
     }
@@ -423,6 +482,9 @@ pub fn uninstall_from_pc(state_dir: &Path) -> Result<(), String> {
         let _ = fs::remove_file(
             PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\OpenGhast.lnk"),
         );
+    }
+    if let Some(desk_dir) = real_desktop_dir() {
+        let _ = fs::remove_file(desk_dir.join("OpenGhast.lnk"));
     }
     if let Some(profile) = std::env::var_os("USERPROFILE") {
         let _ = fs::remove_file(PathBuf::from(profile).join(r"Desktop\OpenGhast.lnk"));
@@ -450,16 +512,45 @@ pub fn uninstall_from_pc(state_dir: &Path) -> Result<(), String> {
             continue;
         }
         if fs::remove_dir_all(&dir).is_err() && dir.exists() {
-            let dir_str = dir.to_string_lossy().into_owned();
-            let cmd = format!(
-                "for /L %i in (1,1,12) do (ping -n 2 127.0.0.1 >nul & rmdir /s /q \"{dir_str}\" 2>nul & if not exist \"{dir_str}\" exit /b 0)"
+            let dir_ps = ps_single_quote(&dir.to_string_lossy());
+            let script = format!(
+                "Start-Sleep -Milliseconds 600; \
+                 for ($i = 0; $i -lt 15; $i++) {{ \
+                   try {{ if (Test-Path -LiteralPath '{dir_ps}') {{ Remove-Item -LiteralPath '{dir_ps}' -Recurse -Force -ErrorAction Stop }}; break }} \
+                   catch {{ Start-Sleep -Milliseconds 350 }} \
+                 }}"
             );
-            let _ = Command::new("cmd.exe")
-                .args(["/d", "/c", &cmd])
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+            let _ = spawn_hidden_powershell(&script);
         }
     }
+    Ok(())
+}
+
+fn create_special_folder_shortcut_vbs(
+    folder: &str,
+    filename: &str,
+    target: &Path,
+    workdir: &Path,
+) -> std::io::Result<()> {
+    let tmp = std::env::temp_dir().join(format!("og_sflnk_{}.vbs", std::process::id()));
+    let esc = |p: &Path| p.to_string_lossy().replace('"', "\"\"");
+    let script = format!(
+        "Set sh = CreateObject(\"WScript.Shell\")\r\n\
+         desk = sh.SpecialFolders(\"{}\")\r\n\
+         Set sc = sh.CreateShortcut(desk & \"\\{}\")\r\n\
+         sc.TargetPath = \"{}\"\r\n\
+         sc.WorkingDirectory = \"{}\"\r\n\
+         sc.IconLocation = \"{},0\"\r\n\
+         sc.Save\r\n",
+        folder,
+        filename,
+        esc(target),
+        esc(workdir),
+        esc(target)
+    );
+    fs::write(&tmp, script)?;
+    let _ = run_hidden("wscript.exe", &["//B", "//Nologo", &tmp.to_string_lossy()]);
+    let _ = fs::remove_file(&tmp);
     Ok(())
 }
 
@@ -569,15 +660,17 @@ pub fn download_and_install_update(download_url: &str) -> Result<PathBuf, String
         return Err("Downloaded file is not a valid Windows executable.".to_owned());
     }
 
-    let staged_str = staged.to_string_lossy().into_owned();
-    let target_str = target_exe.to_string_lossy().into_owned();
-    let cmd = format!(
-        "for /L %i in (1,1,15) do (ping -n 2 127.0.0.1 >nul & move /y \"{staged_str}\" \"{target_str}\" >nul 2>&1 & if exist \"{target_str}\" if not exist \"{staged_str}\" (start \"\" \"{target_str}\" & exit /b 0))"
+    let staged_ps = ps_single_quote(&staged.to_string_lossy());
+    let target_ps = ps_single_quote(&target_exe.to_string_lossy());
+    let script = format!(
+        "Start-Sleep -Milliseconds 600; \
+         for ($i = 0; $i -lt 20; $i++) {{ \
+           try {{ Move-Item -LiteralPath '{staged_ps}' -Destination '{target_ps}' -Force -ErrorAction Stop; break }} \
+           catch {{ Start-Sleep -Milliseconds 350 }} \
+         }}; \
+         if (Test-Path -LiteralPath '{target_ps}') {{ Start-Process -FilePath '{target_ps}' }}"
     );
-    Command::new("cmd.exe")
-        .args(["/d", "/c", &cmd])
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
+    spawn_hidden_powershell(&script)
         .map_err(|e| format!("Could not launch updater helper: {e}"))?;
 
     // If installed on PC, also refresh DisplayVersion in Uninstall registry key on next launch.
