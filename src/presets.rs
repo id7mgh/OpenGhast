@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-/// 1:1 Ghast-compatible JSON preset entry (`{ id, name, config }`).
+/// JSON preset entry (`{ id, name, config }`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Preset {
     pub id: u64,

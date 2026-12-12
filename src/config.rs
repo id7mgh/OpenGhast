@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Core network optimization settings (1:1 compatible with Ghast's config & preset JSON schema).
+/// Core Windows network optimization settings.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NetworkSettings {

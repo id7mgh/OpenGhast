@@ -744,7 +744,7 @@ fn snapshot_path(state_dir: &Path) -> std::path::PathBuf {
     state_dir.join("rollback_snapshot.json")
 }
 
-/// Applies authentic Ghast 1:1 network optimizations in pure Rust.
+/// Applies Windows TCP/IP, NIC, DNS, QoS, and service optimizations in pure Rust.
 pub fn apply_optimizations(
     state_dir: &Path,
     settings: &NetworkSettings,
@@ -866,7 +866,7 @@ pub fn apply_optimizations(
     applied += 5;
 
     // 4. Multimedia Network Priority & QoS Policy (pure registry)
-    // Exact 1:1 mapping: 0 -> SystemResponsiveness=0 & NetworkThrottlingIndex=0xFFFFFFFF;
+    // 0 -> SystemResponsiveness=0 & NetworkThrottlingIndex=0xFFFFFFFF;
     // 1..=100 -> SystemResponsiveness=network_priority & NetworkThrottlingIndex=10.
     let net_prio = settings.network_priority.min(100);
     let throttle_idx: u32 = if net_prio == 0 { 0xFFFF_FFFF } else { 10 };
@@ -1151,7 +1151,7 @@ fn restore_windows_defaults_netsh() {
 fn apply_minecraft_qos_policies(settings: &NetworkSettings) -> Vec<String> {
     remove_minecraft_qos_policies();
     // At 100 (No Limit), no QoS throttle policy is applied.
-    // Below 100, exact 1:1 formula: responsiveness * 100,000,000 bits/sec = responsiveness * 12,500,000 bytes/sec, DSCP 63.
+    // Below 100: responsiveness * 100,000,000 bits/sec = responsiveness * 12,500,000 bytes/sec, DSCP 63.
     let resp = settings.responsiveness.clamp(1, 100);
     if resp >= 100 {
         return Vec::new();
