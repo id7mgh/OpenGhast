@@ -26,12 +26,36 @@ fn run_hidden(program: &str, args: &[&str]) -> i32 {
 }
 
 pub fn default_install_dir() -> Option<PathBuf> {
+    let pf = std::env::var_os("ProgramFiles")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files"));
+    Some(pf.join("OpenGhast"))
+}
+
+pub fn legacy_local_install_dir() -> Option<PathBuf> {
     let local = std::env::var_os("LOCALAPPDATA")?;
     Some(PathBuf::from(local).join("Programs").join("OpenGhast"))
 }
 
+pub fn legacy_appdata_config_dir() -> Option<PathBuf> {
+    let appdata = std::env::var_os("APPDATA")?;
+    Some(
+        PathBuf::from(appdata)
+            .join("org")
+            .join("openghast")
+            .join("OpenGhast"),
+    )
+}
+
 pub fn installed_exe_path() -> Option<PathBuf> {
     Some(default_install_dir()?.join("OpenGhast.exe"))
+}
+
+pub fn is_portable_here() -> bool {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(PORTABLE_MARKER).is_file()))
+        .unwrap_or(false)
 }
 
 pub fn is_running_installed() -> bool {
@@ -198,12 +222,13 @@ pub fn stop_other_instances() {
     unsafe { CloseHandle(snap) };
 }
 
-/// Installs OpenGhast to `%LOCALAPPDATA%\Programs\OpenGhast\OpenGhast.exe`,
-/// creates Start Menu & Desktop shortcuts, and registers Add/Remove Programs uninstaller.
-pub fn install_to_pc() -> Result<PathBuf, String> {
+/// Installs OpenGhast as a normal Windows application in `C:\Program Files\OpenGhast`,
+/// migrates existing config/presets into `Program Files\OpenGhast`, creates Start Menu & Desktop
+/// shortcuts, registers Add/Remove Programs (HKLM), and enables startup registration.
+pub fn install_to_pc(current_config_dir: Option<&Path>) -> Result<PathBuf, String> {
     let src = std::env::current_exe().map_err(|e| format!("Cannot resolve exe: {e}"))?;
-    let dir = default_install_dir().ok_or_else(|| "LOCALAPPDATA unavailable".to_owned())?;
-    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create install dir: {e}"))?;
+    let dir = default_install_dir().ok_or_else(|| "ProgramFiles unavailable".to_owned())?;
+    fs::create_dir_all(&dir).map_err(|e| format!("Cannot create install dir (run as Admin): {e}"))?;
     let dst = dir.join("OpenGhast.exe");
 
     if !src
@@ -230,22 +255,78 @@ pub fn install_to_pc() -> Result<PathBuf, String> {
         }
     }
 
-    // Create Start Menu & Desktop shortcuts cleanly via native Windows Script Host (no PowerShell).
-    if let Some(appdata) = std::env::var_os("APPDATA") {
-        let start_menu = PathBuf::from(appdata)
+    // Migrate config.json and presets.json into C:\Program Files\OpenGhast so everything lives there.
+    let mut migrate_sources: Vec<PathBuf> = Vec::new();
+    if let Some(cur) = current_config_dir {
+        if !cur
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&dir.to_string_lossy())
+        {
+            migrate_sources.push(cur.to_path_buf());
+        }
+    }
+    if let Some(legacy_cfg) = legacy_appdata_config_dir() {
+        migrate_sources.push(legacy_cfg);
+    }
+    for fname in ["config.json", "presets.json", "rollback_snapshot.json"] {
+        let dst_file = dir.join(fname);
+        if !dst_file.is_file() {
+            for src_dir in &migrate_sources {
+                let candidate = src_dir.join(fname);
+                if candidate.is_file() {
+                    let _ = fs::copy(&candidate, &dst_file);
+                    break;
+                }
+            }
+        }
+    }
+
+    // Clean up any legacy %LOCALAPPDATA%\Programs\OpenGhast installation.
+    if let Some(old_dir) = legacy_local_install_dir() {
+        if old_dir.exists()
+            && !src
+                .to_string_lossy()
+                .to_ascii_lowercase()
+                .starts_with(&old_dir.to_string_lossy().to_ascii_lowercase())
+        {
+            let _ = fs::remove_dir_all(&old_dir);
+        }
+    }
+
+    // Create Start Menu (All Users preferred, fallback Current User) & Desktop shortcuts via WSH.
+    let mut start_ok = false;
+    if let Some(progdata) = std::env::var_os("ProgramData") {
+        let all_start = PathBuf::from(progdata)
             .join(r"Microsoft\Windows\Start Menu\Programs\OpenGhast.lnk");
-        let _ = create_shortcut_vbs(&start_menu, &dst, &dir);
+        if create_shortcut_vbs(&all_start, &dst, &dir).is_ok() && all_start.is_file() {
+            start_ok = true;
+        }
+    }
+    if !start_ok {
+        if let Some(appdata) = std::env::var_os("APPDATA") {
+            let start_menu = PathBuf::from(appdata)
+                .join(r"Microsoft\Windows\Start Menu\Programs\OpenGhast.lnk");
+            let _ = create_shortcut_vbs(&start_menu, &dst, &dir);
+        }
     }
     if let Some(profile) = std::env::var_os("USERPROFILE") {
         let desktop = PathBuf::from(profile).join(r"Desktop\OpenGhast.lnk");
         let _ = create_shortcut_vbs(&desktop, &dst, &dir);
     }
 
-    // Register Windows Settings -> Apps / Add or Remove Programs entry
+    // Register Windows Settings -> Apps / Add or Remove Programs entry (HKLM preferred like normal apps).
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let (key, _) = hkcu
-        .create_subkey(UNINSTALL_KEY)
-        .map_err(|e| format!("Cannot write uninstall entry: {e}"))?;
+    let key = match hklm.create_subkey(UNINSTALL_KEY) {
+        Ok((k, _)) => {
+            let _ = hkcu.delete_subkey_all(UNINSTALL_KEY);
+            k
+        }
+        Err(_) => hkcu
+            .create_subkey(UNINSTALL_KEY)
+            .map_err(|e| format!("Cannot write uninstall entry: {e}"))?
+            .0,
+    };
     let dst_str = dst.to_string_lossy().into_owned();
     let dir_str = dir.to_string_lossy().into_owned();
     let uninst_cmd = format!("\"{dst_str}\" --uninstall");
@@ -258,15 +339,50 @@ pub fn install_to_pc() -> Result<PathBuf, String> {
     let _ = key.set_value("NoModify", &1u32);
     let _ = key.set_value("NoRepair", &1u32);
 
+    // Register startup so installed OpenGhast appears in Windows Startup like a standard app.
+    let _ = set_launch_at_startup(true);
+
     Ok(dst)
 }
 
-/// Rolls back network changes, removes startup task, shortcuts, uninstall entry, and installed exe.
+/// Launches the installed `C:\Program Files\OpenGhast\OpenGhast.exe` and, when launched from a
+/// downloaded standalone `.exe` (outside build directories), deletes the old standalone copy after exit
+/// so the `.exe` cleanly moves into `Program Files\OpenGhast`.
+pub fn handoff_to_installed(installed_exe: &Path) {
+    let cur = std::env::current_exe().ok();
+    let installed_str = installed_exe.to_string_lossy().into_owned();
+    let should_delete_src = cur.as_ref().is_some_and(|src| {
+        let low = src.to_string_lossy().to_ascii_lowercase();
+        !low.eq_ignore_ascii_case(&installed_str)
+            && !low.contains(r"\target\")
+            && !low.contains(r"\dist\")
+    });
+
+    if let (true, Some(src)) = (should_delete_src, cur) {
+        let src_str = src.to_string_lossy().into_owned();
+        let cmd = format!(
+            "for /L %i in (1,1,12) do (ping -n 2 127.0.0.1 >nul & del /f /q \"{src_str}\" >nul 2>&1 & if not exist \"{src_str}\" goto :done) & :done & start \"\" \"{installed_str}\""
+        );
+        let _ = Command::new("cmd.exe")
+            .args(["/d", "/c", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn();
+    } else {
+        let _ = Command::new(installed_exe).spawn();
+    }
+}
+
+/// Rolls back network changes, removes startup task, shortcuts, uninstall entries, and installed exe.
 pub fn uninstall_from_pc(state_dir: &Path) -> Result<(), String> {
     stop_other_instances();
     let _ = engine::stop_and_restore(state_dir, false);
     let _ = set_launch_at_startup(false);
 
+    if let Some(progdata) = std::env::var_os("ProgramData") {
+        let _ = fs::remove_file(
+            PathBuf::from(progdata).join(r"Microsoft\Windows\Start Menu\Programs\OpenGhast.lnk"),
+        );
+    }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         let _ = fs::remove_file(
             PathBuf::from(appdata).join(r"Microsoft\Windows\Start Menu\Programs\OpenGhast.lnk"),
@@ -276,14 +392,17 @@ pub fn uninstall_from_pc(state_dir: &Path) -> Result<(), String> {
         let _ = fs::remove_file(PathBuf::from(profile).join(r"Desktop\OpenGhast.lnk"));
     }
 
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let _ = hklm.delete_subkey_all(UNINSTALL_KEY);
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let _ = hkcu.delete_subkey_all(UNINSTALL_KEY);
 
-    if let Some(dir) = default_install_dir() {
-        // Try immediate removal first (succeeds when uninstalling from a downloaded exe).
+    for maybe_dir in [default_install_dir(), legacy_local_install_dir()] {
+        let Some(dir) = maybe_dir else { continue };
+        if !dir.exists() {
+            continue;
+        }
         if fs::remove_dir_all(&dir).is_err() && dir.exists() {
-            // If running from inside the install folder, wait for exit using `ping` (works headless
-            // without a console, unlike `timeout`), then remove the folder cleanly.
             let dir_str = dir.to_string_lossy().into_owned();
             let cmd = format!(
                 "for /L %i in (1,1,12) do (ping -n 2 127.0.0.1 >nul & rmdir /s /q \"{dir_str}\" 2>nul & if not exist \"{dir_str}\" exit /b 0)"

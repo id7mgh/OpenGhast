@@ -12,6 +12,7 @@ fastframe_icons::icons! {
         ArrowLeft => lucide "arrow-left",
         Sun => lucide "sun",
         Moon => lucide "moon",
+        Github => "github",
     }
 }
 

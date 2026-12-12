@@ -97,16 +97,32 @@ pub fn save_presets(config_dir: &Path, presets: &[Preset]) -> std::io::Result<()
     let tmp = config_dir.join("presets.json.tmp");
     let json = serde_json::to_string_pretty(presets)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    fs::write(&tmp, json)?;
-    fs::rename(&tmp, &path)?;
+    fs::write(&tmp, &json)?;
+    if fs::rename(&tmp, &path).is_err() {
+        let _ = fs::remove_file(&path);
+        if fs::rename(&tmp, &path).is_err() {
+            fs::write(&path, &json)?;
+            let _ = fs::remove_file(&tmp);
+        }
+    }
     Ok(())
 }
 
 pub fn new_preset_id() -> u64 {
-    SystemTime::now()
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST_ID: AtomicU64 = AtomicU64::new(1000);
+    let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
-        .unwrap_or(1000)
+        .unwrap_or(1000);
+    let mut cur = LAST_ID.load(Ordering::Relaxed);
+    loop {
+        let next = now.max(cur + 1);
+        match LAST_ID.compare_exchange_weak(cur, next, Ordering::SeqCst, Ordering::Relaxed) {
+            Ok(_) => return next,
+            Err(actual) => cur = actual,
+        }
+    }
 }
 
 /// Imports a Ghast JSON array (`[Preset]`), single Ghast JSON object (`Preset`),

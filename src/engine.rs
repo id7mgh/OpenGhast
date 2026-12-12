@@ -19,6 +19,13 @@ const MM_PROFILE_SUBKEY: &str =
 const PSCHED_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\Psched";
 const TCPIP_QOS_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\QoS";
 const QOS_POLICY_ROOT: &str = r"SOFTWARE\Policies\Microsoft\Windows\QoS";
+const LANMAN_SERVER_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\LanmanServer\Parameters";
+const SERVICE_PROVIDER_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\Tcpip\ServiceProvider";
+const MEMORY_MGMT_SUBKEY: &str =
+    r"SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management";
+const DATA_COLLECTION_SUBKEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\DataCollection";
+const DNSCACHE_PARAMS_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services\Dnscache\Parameters";
+const SERVICES_ROOT_SUBKEY: &str = r"SYSTEM\CurrentControlSet\Services";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NicInfo {
@@ -63,15 +70,36 @@ pub struct NetshSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProcessPrioritySnap {
+    pub pid: u32,
+    pub creation_time: u64,
+    pub original_class: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceSnapEntry {
+    pub name: String,
+    pub start_type: u32,
+    pub delayed_auto: Option<u32>,
+    pub was_running: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RollbackSnapshot {
     pub schema_version: u32,
     pub nic_guid: Option<String>,
     pub nic_name: Option<String>,
     pub original_mtu: Option<u32>,
+    #[serde(default)]
+    pub mtu_changed: bool,
     pub registry: Vec<RegSnapEntry>,
     pub netsh: NetshSnapshot,
     pub qos_policies_created: Vec<String>,
     pub adapter_restart_needed: bool,
+    #[serde(default)]
+    pub bits_host_priority: Option<ProcessPrioritySnap>,
+    #[serde(default)]
+    pub services: Vec<ServiceSnapEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -462,7 +490,7 @@ pub fn will_require_adapter_restart(settings: &NetworkSettings) -> bool {
     if nic.is_virtual {
         return false;
     }
-    if !settings.network_power_saving && nic.class_subkey.is_some() {
+    if settings.network_power_saving && nic.class_subkey.is_some() {
         return true;
     }
     if settings.mtu >= 576 && settings.mtu != nic.mtu {
@@ -662,6 +690,19 @@ fn capture_baseline(nic: Option<&NicInfo>) -> RollbackSnapshot {
     }
     reg_entries.push(read_reg_snap(PSCHED_SUBKEY, "NonBestEffortLimit"));
     reg_entries.push(read_reg_snap(TCPIP_QOS_SUBKEY, "Do not use NLA"));
+    reg_entries.push(read_reg_snap(LANMAN_SERVER_SUBKEY, "Size"));
+    for name in ["LocalPriority", "HostsPriority", "DnsPriority", "NetbtPriority"] {
+        reg_entries.push(read_reg_snap(SERVICE_PROVIDER_SUBKEY, name));
+    }
+    for name in ["NegativeCacheTime", "NegativeSOACacheTime", "NetFailureCacheTime"] {
+        reg_entries.push(read_reg_snap(DNSCACHE_PARAMS_SUBKEY, name));
+    }
+    for name in ["DisablePagingExecutive", "LargeSystemCache"] {
+        reg_entries.push(read_reg_snap(MEMORY_MGMT_SUBKEY, name));
+    }
+    for name in ["AllowTelemetry", "DoNotShowFeedbackNotifications"] {
+        reg_entries.push(read_reg_snap(DATA_COLLECTION_SUBKEY, name));
+    }
 
     if let Some(nic) = nic {
         let iface_key = format!(r"{TCPIP_IFACES_SUBKEY}\{}", nic.guid);
@@ -671,6 +712,7 @@ fn capture_baseline(nic: Option<&NicInfo>) -> RollbackSnapshot {
         if let Some(class_key) = &nic.class_subkey {
             for name in [
                 "*EEE",
+                "*FlowControl",
                 "*GreenEthernet",
                 "*PowerSavingMode",
                 "*GigabitLite",
@@ -684,14 +726,17 @@ fn capture_baseline(nic: Option<&NicInfo>) -> RollbackSnapshot {
     }
 
     RollbackSnapshot {
-        schema_version: 2,
+        schema_version: 3,
         nic_guid: nic.map(|n| n.guid.clone()),
         nic_name: nic.map(|n| n.friendly_name.clone()),
         original_mtu: nic.map(|n| n.mtu),
+        mtu_changed: false,
         registry: reg_entries,
         netsh: capture_netsh_snapshot(),
         qos_policies_created: Vec::new(),
         adapter_restart_needed: false,
+        bits_host_priority: None,
+        services: Vec::new(),
     }
 }
 
@@ -790,12 +835,12 @@ pub fn apply_optimizations(
         }
     }
 
-    // 3. Global TCP/IP Stack & Connection Profile Registry
+    // 3. Global TCP/IP Stack, Connection Profile & System Memory/Telemetry Registry
     let conn = normalize_conn_type(&settings.connection_type);
-    let (win_size, max_retrans): (u32, u32) = match conn {
-        "adsl" => (65535, 3),
-        "vdsl" => (131072, 3),
-        _ => (262144, 2),
+    let (win_size, max_retrans, default_ttl): (u32, u32, u32) = match conn {
+        "adsl" => (65535, 3, 64),
+        "vdsl" => (131072, 3, 128),
+        _ => (262144, 2, 255),
     };
     for (k, v) in [
         ("Tcp1323Opts", 1u32),
@@ -810,15 +855,19 @@ pub fn apply_optimizations(
         ("GlobalMaxTcpWindowSize", win_size),
         ("TcpWindowSize", win_size),
         ("TcpMaxConnectRetransmissions", max_retrans),
+        ("DefaultTTL", default_ttl),
     ] {
         write_reg_dword(TCPIP_PARAMS_SUBKEY, k, v)?;
         applied += 1;
     }
 
-    if !settings.competitive_mode {
-        write_reg_dword(TCPIP_PARAMS_SUBKEY, "DefaultTTL", 64)?;
-        applied += 1;
-    }
+    // Core system, LanmanServer, Memory Management, and DataCollection tweaks
+    let _ = write_reg_dword(LANMAN_SERVER_SUBKEY, "Size", 3);
+    let _ = write_reg_dword(MEMORY_MGMT_SUBKEY, "DisablePagingExecutive", 1);
+    let _ = write_reg_dword(MEMORY_MGMT_SUBKEY, "LargeSystemCache", 0);
+    let _ = write_reg_dword(DATA_COLLECTION_SUBKEY, "AllowTelemetry", 0);
+    let _ = write_reg_dword(DATA_COLLECTION_SUBKEY, "DoNotShowFeedbackNotifications", 1);
+    applied += 5;
 
     // 4. Multimedia Network Priority & QoS Policy (pure registry)
     write_reg_dword(MM_PROFILE_SUBKEY, "NetworkThrottlingIndex", 0xFFFF_FFFF)?;
@@ -832,28 +881,44 @@ pub fn apply_optimizations(
     snapshot.qos_policies_created = created_qos;
     applied += snapshot.qos_policies_created.len();
 
-    // 5. Per-NIC Interface Tweaks (Smart Packets, Latency, Packets Delay, Path MTU)
-    let mut discovered_mtu = None;
-    let target_mtu = if settings.mtu == 0 {
-        let d = discover_max_path_mtu();
-        discovered_mtu = d;
-        d
-    } else {
-        Some(settings.mtu.clamp(576, 1500))
-    };
+    // 5. Packet Optimization (Smart Packets): DNS priority, DNS cache, flushdns, and BITS host priority
+    if settings.smart_packets {
+        let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "LocalPriority", 4);
+        let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "HostsPriority", 5);
+        let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "DnsPriority", 6);
+        let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "NetbtPriority", 7);
+        let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NegativeCacheTime", 0);
+        let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NegativeSOACacheTime", 0);
+        let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NetFailureCacheTime", 0);
+        let _ = run_hidden("ipconfig", &["/flushdns"]);
+        if snapshot.bits_host_priority.is_none() {
+            if let Some(snap) = boost_bits_service_host_priority() {
+                snapshot.bits_host_priority = Some(snap);
+            }
+        } else {
+            let _ = boost_bits_service_host_priority();
+        }
+        applied += 8;
+    }
+
+    // 6. Competitive / Low-Latency compatibility services (keeps screenshare-checked services active)
+    if settings.competitive_mode {
+        let svc_snaps = ensure_compatibility_services(&snapshot.services);
+        if snapshot.services.is_empty() {
+            snapshot.services = svc_snaps;
+        }
+        applied += 1;
+    }
+
+    // 7. Per-NIC Interface Tweaks (Packet Optimization, Latency, Packets Delay, Manual MTU)
+    // Auto MTU (0) uses Windows Path MTU Discovery (EnablePMTUDiscovery=1) automatically with zero extra checks.
+    let discovered_mtu = None;
+    let manual_mtu = (settings.mtu >= 576).then(|| settings.mtu.clamp(576, 1500));
 
     if let Some(nic) = &nic {
         let iface_key = format!(r"{TCPIP_IFACES_SUBKEY}\{}", nic.guid);
         let ack_freq = if settings.smart_packets {
-            if settings.latency <= 10 {
-                1
-            } else if settings.latency <= 80 {
-                2
-            } else if settings.latency <= 170 {
-                3
-            } else {
-                4
-            }
+            settings.latency.clamp(1, 255)
         } else {
             2
         };
@@ -863,8 +928,8 @@ pub fn apply_optimizations(
         write_reg_dword(&iface_key, "TCPNoDelay", nodelay)?;
         applied += 3;
 
-        if let Some(mtu) = target_mtu {
-            if mtu >= 576 && mtu <= 1500 {
+        if let Some(mtu) = manual_mtu {
+            if mtu != nic.mtu {
                 write_reg_dword(&iface_key, "MTU", mtu)?;
                 let mtu_arg = format!("mtu={mtu}");
                 let _ = run_hidden(
@@ -879,15 +944,14 @@ pub fn apply_optimizations(
                         "store=persistent",
                     ],
                 );
-                if mtu != nic.mtu {
-                    needs_restart = true;
-                }
+                snapshot.mtu_changed = true;
+                needs_restart = true;
                 applied += 1;
             }
         }
 
-        // 6. NIC Power Saving (*EEE / GreenEthernet) when disabled
-        if !settings.network_power_saving {
+        // 8. NIC Power Saving (*EEE / *FlowControl / GreenEthernet) disabled when enabled in UI
+        if settings.network_power_saving {
             if let Some(class_key) = &nic.class_subkey {
                 if nic.eee_supported {
                     let _ = write_reg_sz(class_key, "*EEE", "0");
@@ -895,6 +959,7 @@ pub fn apply_optimizations(
                     applied += 1;
                 }
                 for key_name in [
+                    "*FlowControl",
                     "*GreenEthernet",
                     "*PowerSavingMode",
                     "*GigabitLite",
@@ -920,7 +985,7 @@ pub fn apply_optimizations(
         }
     }
 
-    // 7. Priority Mode (native Win32 process priority for running Minecraft)
+    // 9. Priority Mode (native Win32 process priority for running Minecraft)
     if settings.ghast_priority_mode {
         set_minecraft_process_priority(true);
         applied += 1;
@@ -968,8 +1033,17 @@ pub fn stop_and_restore(state_dir: &Path, allow_adapter_restart: bool) -> Result
                 restore_netsh(&snap.netsh);
                 restored += 8;
 
+                if let Some(bits_snap) = &snap.bits_host_priority {
+                    restore_process_priority_snap(bits_snap);
+                    restored += 1;
+                }
+                if !snap.services.is_empty() {
+                    restore_captured_services(&snap.services);
+                    restored += snap.services.len();
+                }
+
                 if let (Some(name), Some(orig_mtu)) = (&snap.nic_name, snap.original_mtu) {
-                    if orig_mtu >= 576 {
+                    if snap.mtu_changed && orig_mtu >= 576 {
                         let mtu_arg = format!("mtu={orig_mtu}");
                         let _ = run_hidden(
                             "netsh",
@@ -1190,4 +1264,223 @@ fn restart_adapter_native(friendly_name: &str) -> bool {
     );
     std::thread::sleep(std::time::Duration::from_millis(900));
     rc2 == 0
+}
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn query_service_pid_and_running(service_name: &str) -> Option<(u32, bool)> {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_STATUS_PROCESS,
+    };
+
+    let scm = unsafe { OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT) };
+    if scm.is_null() {
+        return None;
+    }
+    let wide = wide_null(service_name);
+    let svc = unsafe { OpenServiceW(scm, wide.as_ptr(), SERVICE_QUERY_STATUS) };
+    if svc.is_null() {
+        unsafe { CloseServiceHandle(scm) };
+        return None;
+    }
+    let mut ssp: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+    let mut needed: u32 = 0;
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            svc,
+            SC_STATUS_PROCESS_INFO,
+            (&mut ssp as *mut SERVICE_STATUS_PROCESS) as *mut u8,
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        )
+    };
+    unsafe {
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+    }
+    if ok == 0 {
+        return None;
+    }
+    Some((ssp.dwProcessId, ssp.dwCurrentState == SERVICE_RUNNING))
+}
+
+fn get_process_creation_time(hproc: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::Foundation::FILETIME;
+    use windows_sys::Win32::System::Threading::GetProcessTimes;
+
+    let mut creation = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let mut exit_t = creation;
+    let mut kernel_t = creation;
+    let mut user_t = creation;
+    let ok = unsafe { GetProcessTimes(hproc, &mut creation, &mut exit_t, &mut kernel_t, &mut user_t) };
+    if ok == 0 {
+        return None;
+    }
+    Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
+}
+
+/// Ensures `BITS` is running and boosts its service-host (`svchost.exe`) priority to `High`,
+/// returning `(pid, creation_time, original_class)` so Stop restores only the exact same process.
+fn boost_bits_service_host_priority() -> Option<ProcessPrioritySnap> {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        GetPriorityClass, HIGH_PRIORITY_CLASS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        PROCESS_SET_INFORMATION, SetPriorityClass,
+    };
+
+    let (mut pid, running) = query_service_pid_and_running("BITS")?;
+    if !running || pid == 0 {
+        let _ = run_hidden("sc.exe", &["start", "BITS"]);
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        let (new_pid, now_running) = query_service_pid_and_running("BITS")?;
+        if !now_running || new_pid == 0 {
+            return None;
+        }
+        pid = new_pid;
+    }
+
+    let hproc = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+            0,
+            pid,
+        )
+    };
+    if hproc.is_null() {
+        return None;
+    }
+    let creation_time = get_process_creation_time(hproc).unwrap_or(0);
+    let original_class = unsafe { GetPriorityClass(hproc) };
+    let ok = unsafe { SetPriorityClass(hproc, HIGH_PRIORITY_CLASS) } != 0;
+    unsafe { CloseHandle(hproc) };
+
+    if ok && original_class != 0 {
+        Some(ProcessPrioritySnap {
+            pid,
+            creation_time,
+            original_class,
+        })
+    } else {
+        None
+    }
+}
+
+fn restore_process_priority_snap(snap: &ProcessPrioritySnap) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{
+        OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, SetPriorityClass,
+    };
+
+    if snap.pid == 0 || snap.original_class == 0 {
+        return;
+    }
+    let hproc = unsafe {
+        OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SET_INFORMATION,
+            0,
+            snap.pid,
+        )
+    };
+    if hproc.is_null() {
+        return;
+    }
+    let same_proc = snap.creation_time == 0
+        || get_process_creation_time(hproc).is_some_and(|ct| ct == snap.creation_time);
+    if same_proc {
+        unsafe {
+            SetPriorityClass(hproc, snap.original_class);
+        }
+    }
+    unsafe { CloseHandle(hproc) };
+}
+
+fn capture_service_snap(name: &str) -> Option<ServiceSnapEntry> {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    let sub = format!(r"{SERVICES_ROOT_SUBKEY}\{name}");
+    let key = hklm.open_subkey(&sub).ok()?;
+    let start_type: u32 = key.get_value("Start").ok()?;
+    let delayed_auto: Option<u32> = key.get_value("DelayedAutostart").ok();
+    let was_running = query_service_pid_and_running(name)
+        .map(|(_, r)| r)
+        .unwrap_or(false);
+    Some(ServiceSnapEntry {
+        name: name.to_owned(),
+        start_type,
+        delayed_auto,
+        was_running,
+    })
+}
+
+/// Ensures Windows compatibility services stay enabled/running when Competitive / Low-Latency Mode is ON,
+/// matching Ghast's observed Run behavior, while capturing original StartType & State for exact Stop restore.
+fn ensure_compatibility_services(existing: &[ServiceSnapEntry]) -> Vec<ServiceSnapEntry> {
+    let targets: [(&str, &str, bool); 8] = [
+        ("DiagTrack", "auto", true),
+        ("SysMain", "auto", true),
+        ("DPS", "auto", true),
+        ("DusmSvc", "auto", true),
+        ("WSearch", "delayed-auto", false),
+        ("PcaSvc", "delayed-auto", true),
+        ("Appinfo", "demand", false),
+        ("BITS", "delayed-auto", true),
+    ];
+
+    let mut captured = Vec::new();
+    for (svc, desired_start, should_start) in targets {
+        if existing.is_empty() {
+            if let Some(snap) = capture_service_snap(svc) {
+                captured.push(snap);
+            }
+        }
+        let _ = run_hidden("sc.exe", &["config", svc, "start=", desired_start]);
+        if should_start {
+            if !query_service_pid_and_running(svc).is_some_and(|(_, r)| r) {
+                let _ = run_hidden("sc.exe", &["start", svc]);
+            }
+        }
+    }
+    captured
+}
+
+fn restore_captured_services(services: &[ServiceSnapEntry]) {
+    let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+    for svc in services {
+        let mode = match (svc.start_type, svc.delayed_auto) {
+            (2, Some(1)) => "delayed-auto",
+            (2, _) => "auto",
+            (3, _) => "demand",
+            (4, _) => "disabled",
+            (1, _) => "system",
+            _ => continue,
+        };
+        let _ = run_hidden("sc.exe", &["config", &svc.name, "start=", mode]);
+
+        // Restore DelayedAutostart exact presence if it was absent originally
+        let sub = format!(r"{SERVICES_ROOT_SUBKEY}\{}", svc.name);
+        if let Ok(key) = hklm.open_subkey_with_flags(&sub, KEY_SET_VALUE) {
+            match svc.delayed_auto {
+                Some(v) => {
+                    let _ = key.set_value("DelayedAutostart", &v);
+                }
+                None => {
+                    let _ = key.delete_value("DelayedAutostart");
+                }
+            }
+        }
+
+        let is_running = query_service_pid_and_running(&svc.name)
+            .map(|(_, r)| r)
+            .unwrap_or(false);
+        if !svc.was_running && is_running {
+            let _ = run_hidden("sc.exe", &["stop", &svc.name]);
+        } else if svc.was_running && !is_running {
+            let _ = run_hidden("sc.exe", &["start", &svc.name]);
+        }
+    }
 }

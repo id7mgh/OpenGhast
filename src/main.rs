@@ -8,7 +8,7 @@ mod presets;
 mod ui;
 
 use crate::ui::{AppWindow, OpenGhastApp};
-use fastframe_dirs::{App as DirApp, Mode};
+use fastframe_dirs::App as DirApp;
 use fastframe_instance::{Claim, Slot};
 use fastframe_shell::{Shell, Waker};
 use std::path::PathBuf;
@@ -20,16 +20,30 @@ const DIRS: DirApp = DirApp {
     ..DirApp::new("openghast", "org", "openghast", "OpenGhast")
 };
 
+/// Resolves config & state directories without using `%APPDATA%`:
+/// - Installed (`C:\Program Files\OpenGhast\OpenGhast.exe`): stores everything in `C:\Program Files\OpenGhast`.
+/// - Portable (`openghast-portable.txt` next to exe): stores everything beside `OpenGhast.exe`.
+/// - Standalone (downloaded exe before installing): uses `C:\Program Files\OpenGhast` if already installed,
+///   otherwise beside the executable.
 fn resolve_dirs() -> (PathBuf, PathBuf, bool) {
-    let discovery = DIRS.discover(|_, _| Ok(()));
-    let is_portable = matches!(discovery.mode, Mode::Portable { .. });
-    if let Some(d) = discovery.dirs {
-        return (d.config, d.state, is_portable);
-    }
-    let fallback = std::env::var_os("APPDATA")
-        .map(|a| PathBuf::from(a).join("OpenGhast"))
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
-    (fallback.clone(), fallback, is_portable)
+
+    if install::is_running_installed() {
+        let dir = install::default_install_dir().unwrap_or(exe_dir);
+        return (dir.clone(), dir, false);
+    }
+    if install::is_portable_here() {
+        return (exe_dir.clone(), exe_dir, true);
+    }
+    if install::is_installed_on_pc() {
+        if let Some(dir) = install::default_install_dir() {
+            return (dir.clone(), dir, false);
+        }
+    }
+    (exe_dir.clone(), exe_dir, false)
 }
 
 fn run_self_test(config_dir: &std::path::Path) -> i32 {
@@ -128,7 +142,7 @@ fn main() {
         return;
     }
     if is_install {
-        let _ = install::install_to_pc();
+        let _ = install::install_to_pc(Some(&config_dir));
         return;
     }
     if is_uninstall {

@@ -16,7 +16,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
-const LOOK_NAMES: [&str; 4] = ["Fastframe", "Studio", "Shadcn", "Signal"];
+const LOOK_NAMES: [&str; 4] = ["Default", "Studio", "Shadcn", "Signal"];
+const REPO_URL: &str = "https://github.com/id7mgh/OpenGhast";
 const HEADER_HEIGHT: f32 = 52.0;
 const TAB_ANIM_SECS: f32 = 0.24;
 
@@ -619,6 +620,28 @@ impl OpenGhastApp {
         resp.on_hover_text(tip);
     }
 
+    fn slider_range_hint(ui: &mut egui::Ui, width: f32, low_label: &str, high_label: &str) {
+        let t = tokens(ui.ctx());
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 16.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.label(
+                    egui::RichText::new(low_label)
+                        .size(11.5)
+                        .color(t.muted_foreground),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(
+                        egui::RichText::new(high_label)
+                            .size(11.5)
+                            .color(t.muted_foreground),
+                    );
+                });
+            },
+        );
+    }
+
     fn draw_caption_buttons(&self, ui: &mut egui::Ui, header_rect: egui::Rect) {
         let ctx = ui.ctx().clone();
         let t = tokens(&ctx);
@@ -1026,7 +1049,7 @@ impl OpenGhastApp {
                     );
                     Self::info_icon(
                         ui,
-                        "Sends TCP packets immediately without Nagle buffering (TCPNoDelay and TcpAckFrequency).",
+                        "Enables TCPNoDelay, optimizes DNS lookup cache/priority, flushes DNS, and boosts BITS host priority.",
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1040,7 +1063,7 @@ impl OpenGhastApp {
 
                 // Latency
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Latency")
@@ -1048,7 +1071,7 @@ impl OpenGhastApp {
                         );
                         Self::info_icon(
                             ui,
-                            "Sets TCP acknowledgment aggressiveness. Lower values acknowledge faster.",
+                            "TCP ACK batch size (TcpAckFrequency). 1 = lowest (immediate ACK), 255 = highest (batched).",
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
@@ -1066,11 +1089,17 @@ impl OpenGhastApp {
                         self.cfg.settings.latency = (lat.round() as u32).clamp(1, 255);
                         changed = true;
                     }
+                    Self::slider_range_hint(
+                        ui,
+                        col_w,
+                        "1: Lowest (Immediate)",
+                        "255: Highest (Batched)",
+                    );
                 });
 
                 // Responsiveness
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Responsiveness")
@@ -1078,7 +1107,7 @@ impl OpenGhastApp {
                         );
                         Self::info_icon(
                             ui,
-                            "100% disables QoS rate capping. Values 1 to 99% cap outgoing QoS throughput.",
+                            "Caps outgoing game QoS bandwidth. 1% = strictest cap, 99% = lightest cap, 100% = no limit.",
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let lbl = if self.cfg.settings.responsiveness >= 100 {
@@ -1097,6 +1126,12 @@ impl OpenGhastApp {
                         self.cfg.settings.responsiveness = (resp.round() as u32).clamp(1, 100);
                         changed = true;
                     }
+                    Self::slider_range_hint(
+                        ui,
+                        col_w,
+                        "1%: Strict Cap",
+                        "100%: No Limit",
+                    );
                 });
 
                 // Tuning & Type side-by-side
@@ -1144,7 +1179,7 @@ impl OpenGhastApp {
                             );
                             Self::info_icon(
                                 ui,
-                                "Selects TCP window sizing and retransmission profile for your line.",
+                                "Tunes packet TTL and TCP window profile for your line (ADSL: 64, VDSL: 128, Fiber: 255).",
                             );
                         });
                         let mut conn = self.cfg.settings.connection_type.clone();
@@ -1193,7 +1228,7 @@ impl OpenGhastApp {
                     );
                     Self::info_icon(
                         ui,
-                        "Preserves default Windows IP TTL instead of overriding DefaultTTL.",
+                        "Keeps required Windows compatibility services active while optimizations are running.",
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1219,6 +1254,35 @@ impl OpenGhastApp {
                         );
                     });
                 }
+
+                // Clickable GitHub link icon matching current dark/light theme
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let ctx = ui.ctx().clone();
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(30.0, 30.0), egui::Sense::click());
+                        let resp = resp
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Open OpenGhast on GitHub");
+                        let hov = ctx.animate_bool_with_time(
+                            resp.id.with("gh_h"),
+                            resp.hovered(),
+                            0.12,
+                        );
+                        if hov > 0.01 {
+                            ui.painter()
+                                .rect_filled(rect, 7.0, t.muted.gamma_multiply(0.85 * hov));
+                        }
+                        let tint = blend_color(t.muted_foreground, t.foreground, hov);
+                        let img_rect =
+                            egui::Rect::from_center_size(rect.center(), egui::vec2(18.0, 18.0));
+                        UiIcon::Github.image(tint, 18.0).paint_at(ui, img_rect);
+                        if resp.clicked() {
+                            ctx.open_url(egui::OpenUrl::new_tab(REPO_URL));
+                        }
+                    });
+                });
             });
 
         if changed {
@@ -1504,7 +1568,8 @@ impl OpenGhastApp {
                 ui.set_width(col_w);
                 ui.spacing_mut().item_spacing.y = 15.0;
 
-                // MTU Size with full-size Auto / Manual segmented selector
+                // MTU Size: Auto uses Windows Path MTU Discovery automatically (no extra checks);
+                // Manual lets you drag (1400..=1500) or type a value (576..=1500) directly.
                 ui.vertical(|ui| {
                     ui.spacing_mut().item_spacing.y = 8.0;
                     ui.horizontal(|ui| {
@@ -1514,16 +1579,9 @@ impl OpenGhastApp {
                         );
                         Self::info_icon(
                             ui,
-                            "Maximum Transmission Unit. Auto probes the largest non-fragmented Path MTU.",
+                            "Maximum Transmission Unit. Auto lets Windows Path MTU Discovery handle sizing automatically. Manual forces a specific value.",
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(!self.busy, Button::new("Detect").small())
-                                .clicked()
-                            {
-                                self.spawn_mtu_detect();
-                            }
-                            ui.add_space(8.0);
                             let mut is_auto = self.cfg.settings.mtu == 0;
                             let r = ui.add(
                                 Picker::new("mtu_mode_pick", &mut is_auto)
@@ -1545,12 +1603,12 @@ impl OpenGhastApp {
 
                     if self.cfg.settings.mtu != 0 {
                         ui.horizontal(|ui| {
-                            let mut mtu_f = self.cfg.settings.mtu as f32;
+                            let mut mtu_f = (self.cfg.settings.mtu as f32).clamp(1400.0, 1500.0);
                             if ui
                                 .add(
-                                    Slider::new(&mut mtu_f, 576.0..=1500.0)
+                                    Slider::new(&mut mtu_f, 1400.0..=1500.0)
                                         .step(1.0)
-                                        .length((col_w - 86.0).max(160.0)),
+                                        .length((col_w - 154.0).max(150.0)),
                                 )
                                 .changed()
                             {
@@ -1564,7 +1622,7 @@ impl OpenGhastApp {
                             let inp = ui.add(
                                 Input::new(&mut self.mtu_input)
                                     .placeholder("1500")
-                                    .width(74.0)
+                                    .width(70.0)
                                     .small(),
                             );
                             if inp.changed() {
@@ -1593,16 +1651,24 @@ impl OpenGhastApp {
                                 self.mtu_input = clamped.to_string();
                                 changed = true;
                             }
+                            ui.add_space(4.0);
+                            if ui
+                                .add_enabled(!self.busy, Button::new("Detect").small())
+                                .clicked()
+                            {
+                                self.spawn_mtu_detect();
+                            }
                         });
-                    } else if let Some(d) = &self.detected_mtu {
-                        let detail = if d.rtt_ms > 0 {
-                            format!("Detected Path MTU: {} ({} ms via {})", d.mtu, d.rtt_ms, d.host)
-                        } else {
-                            format!("Detected Path MTU: {}", d.mtu)
-                        };
+                        Self::slider_range_hint(
+                            ui,
+                            (col_w - 154.0).max(150.0),
+                            "1400 (Smaller)",
+                            "1500 (Standard)",
+                        );
+                    } else {
                         ui.label(
-                            egui::RichText::new(detail)
-                                .size(13.5)
+                            egui::RichText::new("Automatic (Windows Path MTU Discovery)")
+                                .size(12.5)
                                 .color(t.muted_foreground),
                         );
                     }
@@ -1610,7 +1676,7 @@ impl OpenGhastApp {
 
                 // Packets Delay
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Packets Delay")
@@ -1618,7 +1684,7 @@ impl OpenGhastApp {
                         );
                         Self::info_icon(
                             ui,
-                            "TcpDelAckTicks timer value (0 for immediate ACK, up to 6).",
+                            "Wait timer before sending TCP ACK packets (TcpDelAckTicks). 0 = fastest (off), 6 = slowest.",
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
@@ -1636,11 +1702,12 @@ impl OpenGhastApp {
                         self.cfg.settings.packets_delay = (pd.round() as u32).clamp(0, 6);
                         changed = true;
                     }
+                    Self::slider_range_hint(ui, col_w, "0: Fastest (Off)", "6: Slowest");
                 });
 
                 // Network Priority
                 ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 6.0;
+                    ui.spacing_mut().item_spacing.y = 5.0;
                     ui.horizontal(|ui| {
                         ui.label(
                             egui::RichText::new("Network Priority")
@@ -1648,7 +1715,7 @@ impl OpenGhastApp {
                         );
                         Self::info_icon(
                             ui,
-                            "Adjusts Windows Multimedia SystemResponsiveness share (0 to 100).",
+                            "Adjusts Windows Multimedia SystemResponsiveness share. 0 = fastest, 100 = slowest.",
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             ui.label(
@@ -1669,6 +1736,7 @@ impl OpenGhastApp {
                         self.cfg.settings.network_priority = (np.round() as u32).clamp(0, 100);
                         changed = true;
                     }
+                    Self::slider_range_hint(ui, col_w, "0: Fastest", "100: Slowest");
                 });
 
                 // Congestion Provider
@@ -1734,7 +1802,7 @@ impl OpenGhastApp {
                     );
                     Self::info_icon(
                         ui,
-                        "Disable to turn off EEE and Green Ethernet on the primary NIC.",
+                        "Enable to turn off NIC power-saving features (*EEE, Flow Control, Green Ethernet) to avoid latency spikes.",
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -2018,20 +2086,32 @@ impl OpenGhastApp {
                                         } else {
                                             if ui.add(Button::primary("Install").small()).clicked()
                                             {
-                                                match install::install_to_pc() {
+                                                match install::install_to_pc(Some(&self.config_dir)) {
                                                     Ok(dst) => {
                                                         self.installed_on_pc = true;
+                                                        self.startup_enabled = true;
+                                                        self.cfg.launch_at_startup = true;
                                                         self.cfg.install_prompt_seen = true;
                                                         self.cfg.dismissed_install_fingerprint =
                                                             Some(self.exe_fingerprint.clone());
-                                                        self.save_cfg();
-                                                        self.status_notice = Some((
-                                                            false,
-                                                            format!(
-                                                                "Installed to {}",
-                                                                dst.display()
-                                                            ),
-                                                        ));
+                                                        if let Some(dir) = dst.parent() {
+                                                            let _ = self.cfg.save(dir);
+                                                        }
+                                                        if !install::is_running_installed() {
+                                                            install::handoff_to_installed(&dst);
+                                                            self.quit_requested = true;
+                                                            ui.ctx().send_viewport_cmd(
+                                                                egui::ViewportCommand::Close,
+                                                            );
+                                                        } else {
+                                                            self.status_notice = Some((
+                                                                false,
+                                                                format!(
+                                                                    "Installed to {}",
+                                                                    dst.display()
+                                                                ),
+                                                            ));
+                                                        }
                                                     }
                                                     Err(err) => {
                                                         self.status_notice = Some((true, err));
@@ -2124,9 +2204,9 @@ impl OpenGhastApp {
             "Install OpenGhast?"
         };
         let dlg_desc = if already_installed {
-            "OpenGhast is already installed on this PC. Update your installation or uninstall it right away."
+            "OpenGhast is already installed in Program Files. Update your installation or uninstall it right away."
         } else {
-            "Install OpenGhast to your PC with Start Menu shortcuts and an uninstaller, or use it in portable mode."
+            "Install OpenGhast to Program Files with Start Menu shortcuts, startup, and an uninstaller, or use it in portable mode."
         };
         Dialog::new("first_run_install_dlg")
             .title(dlg_title)
@@ -2165,11 +2245,22 @@ impl OpenGhastApp {
             self.cfg.install_prompt_seen = true;
             self.cfg.dismissed_install_fingerprint = Some(self.exe_fingerprint.clone());
             match act {
-                "install" => match install::install_to_pc() {
+                "install" => match install::install_to_pc(Some(&self.config_dir)) {
                     Ok(dst) => {
                         self.installed_on_pc = true;
-                        self.status_notice =
-                            Some((false, format!("Installed to {}", dst.display())));
+                        self.startup_enabled = true;
+                        self.cfg.launch_at_startup = true;
+                        if let Some(dir) = dst.parent() {
+                            let _ = self.cfg.save(dir);
+                        }
+                        if !install::is_running_installed() {
+                            install::handoff_to_installed(&dst);
+                            self.quit_requested = true;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        } else {
+                            self.status_notice =
+                                Some((false, format!("Installed to {}", dst.display())));
+                        }
                     }
                     Err(err) => self.status_notice = Some((true, err)),
                 },

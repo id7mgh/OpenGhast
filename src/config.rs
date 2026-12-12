@@ -167,7 +167,7 @@ fn default_schema_version() -> u32 {
     3
 }
 fn default_look() -> String {
-    "fastframe".to_owned()
+    "default".to_owned()
 }
 fn default_manual_mtu() -> u32 {
     1500
@@ -181,7 +181,7 @@ impl Default for AppConfig {
             running: false,
             last_run_settings: None,
             dark_mode: true,
-            look: "fastframe".to_owned(),
+            look: "default".to_owned(),
             theme: None,
             show_tray_icon: true,
             close_to_tray: true,
@@ -202,6 +202,9 @@ impl AppConfig {
                 cfg.settings.normalize();
                 if cfg.settings.mtu >= 576 {
                     cfg.manual_mtu_value = cfg.settings.mtu;
+                }
+                if cfg.look.eq_ignore_ascii_case("fastframe") {
+                    cfg.look = "default".to_owned();
                 }
                 if cfg.schema_version < 3 {
                     cfg.show_tray_icon = true;
@@ -235,8 +238,14 @@ impl AppConfig {
         let tmp = config_dir.join("config.json.tmp");
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, &path)?;
+        fs::write(&tmp, &json)?;
+        if fs::rename(&tmp, &path).is_err() {
+            let _ = fs::remove_file(&path);
+            if fs::rename(&tmp, &path).is_err() {
+                fs::write(&path, &json)?;
+                let _ = fs::remove_file(&tmp);
+            }
+        }
         Ok(())
     }
 
