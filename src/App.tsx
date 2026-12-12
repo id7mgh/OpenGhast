@@ -27,7 +27,7 @@ const FEATURES = [
   {
     title: "Install or portable",
     detail:
-      "Install it normally with shortcuts and system tray support, or keep it portable inside any folder.",
+      "Install it cleanly to Program Files with shortcuts, startup, and system tray support, or keep it portable inside any folder.",
   },
 ];
 
@@ -307,9 +307,7 @@ export default function App() {
           <p className="mt-4 text-base leading-7 text-muted-foreground sm:text-lg">
             I built OpenGhast after my experience as a paying user before the
             relaunch. The older program was discontinued, and existing users had
-            to pay again for the new release. Tools for basic Windows network
-            settings should remain open source, free to use, and always
-            available.
+            to pay again for the new release.
           </p>
         </section>
       </main>
