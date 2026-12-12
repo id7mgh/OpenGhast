@@ -779,24 +779,20 @@ pub fn apply_optimizations(
     // 1. Netsh TCP Global & Heuristics
     let tuning = tuning_to_netsh(&settings.tuning);
     let ecn = if settings.is_connection_stable { "enabled" } else { "disabled" };
-    let rsc = if settings.is_connection_stable { "enabled" } else { "disabled" };
-    let rto = if settings.is_connection_stable { "2000" } else { "3000" };
 
     let tuning_arg = format!("autotuninglevel={tuning}");
     let ecn_arg = format!("ecncapability={ecn}");
-    let rsc_arg = format!("rsc={rsc}");
-    let rto_arg = format!("initialrto={rto}");
 
     for args in [
         vec!["int", "tcp", "set", "global", &tuning_arg],
         vec!["int", "tcp", "set", "global", &ecn_arg],
         vec!["int", "tcp", "set", "global", "timestamps=disabled"],
         vec!["int", "tcp", "set", "global", "rss=enabled"],
-        vec!["int", "tcp", "set", "global", &rsc_arg],
+        vec!["int", "tcp", "set", "global", "rsc=enabled"],
         vec!["int", "tcp", "set", "global", "nonsackrttresiliency=disabled"],
         vec!["int", "tcp", "set", "global", "dca=enabled"],
         vec!["int", "tcp", "set", "global", "chimney=disabled"],
-        vec!["int", "tcp", "set", "global", &rto_arg],
+        vec!["int", "tcp", "set", "global", "initialrto=2000"],
         vec!["int", "tcp", "set", "heuristics", "disabled"],
         vec!["interface", "isatap", "set", "state=disabled"],
         vec!["int", "ip", "set", "global", "taskoffload=enabled"],
@@ -870,27 +866,32 @@ pub fn apply_optimizations(
     applied += 5;
 
     // 4. Multimedia Network Priority & QoS Policy (pure registry)
-    write_reg_dword(MM_PROFILE_SUBKEY, "NetworkThrottlingIndex", 0xFFFF_FFFF)?;
-    let sys_resp = ((settings.network_priority as f32) * 0.2).round() as u32;
-    write_reg_dword(MM_PROFILE_SUBKEY, "SystemResponsiveness", sys_resp.min(20))?;
+    // Exact 1:1 mapping: 0 -> SystemResponsiveness=0 & NetworkThrottlingIndex=0xFFFFFFFF;
+    // 1..=100 -> SystemResponsiveness=network_priority & NetworkThrottlingIndex=10.
+    let net_prio = settings.network_priority.min(100);
+    let throttle_idx: u32 = if net_prio == 0 { 0xFFFF_FFFF } else { 10 };
+    write_reg_dword(MM_PROFILE_SUBKEY, "NetworkThrottlingIndex", throttle_idx)?;
+    write_reg_dword(MM_PROFILE_SUBKEY, "SystemResponsiveness", net_prio)?;
     write_reg_dword(PSCHED_SUBKEY, "NonBestEffortLimit", 0)?;
     write_reg_sz(TCPIP_QOS_SUBKEY, "Do not use NLA", "1")?;
     applied += 4;
 
-    let created_qos = apply_minecraft_qos_policies(settings, nic.as_ref());
+    let created_qos = apply_minecraft_qos_policies(settings);
     snapshot.qos_policies_created = created_qos;
     applied += snapshot.qos_policies_created.len();
 
-    // 5. Packet Optimization (Smart Packets): DNS priority, DNS cache, flushdns, and BITS host priority
+    // 5. DNS Resolution Priority, DNS Cache & Flush (always applied) + Packet Optimization (BITS host priority)
+    let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "LocalPriority", 4);
+    let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "HostsPriority", 5);
+    let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "DnsPriority", 6);
+    let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "NetbtPriority", 7);
+    let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NegativeCacheTime", 0);
+    let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NegativeSOACacheTime", 0);
+    let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NetFailureCacheTime", 0);
+    let _ = run_hidden("ipconfig", &["/flushdns"]);
+    applied += 7;
+
     if settings.smart_packets {
-        let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "LocalPriority", 4);
-        let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "HostsPriority", 5);
-        let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "DnsPriority", 6);
-        let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "NetbtPriority", 7);
-        let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NegativeCacheTime", 0);
-        let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NegativeSOACacheTime", 0);
-        let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NetFailureCacheTime", 0);
-        let _ = run_hidden("ipconfig", &["/flushdns"]);
         if snapshot.bits_host_priority.is_none() {
             if let Some(snap) = boost_bits_service_host_priority() {
                 snapshot.bits_host_priority = Some(snap);
@@ -898,7 +899,7 @@ pub fn apply_optimizations(
         } else {
             let _ = boost_bits_service_host_priority();
         }
-        applied += 8;
+        applied += 1;
     }
 
     // 6. Competitive / Low-Latency compatibility services (keeps screenshare-checked services active)
@@ -910,22 +911,17 @@ pub fn apply_optimizations(
         applied += 1;
     }
 
-    // 7. Per-NIC Interface Tweaks (Packet Optimization, Latency, Packets Delay, Manual MTU)
+    // 7. Per-NIC Interface Tweaks (Latency, Packets Delay, TCPNoDelay, Manual MTU)
     // Auto MTU (0) uses Windows Path MTU Discovery (EnablePMTUDiscovery=1) automatically with zero extra checks.
     let discovered_mtu = None;
     let manual_mtu = (settings.mtu >= 576).then(|| settings.mtu.clamp(576, 1500));
 
     if let Some(nic) = &nic {
         let iface_key = format!(r"{TCPIP_IFACES_SUBKEY}\{}", nic.guid);
-        let ack_freq = if settings.smart_packets {
-            settings.latency.clamp(1, 255)
-        } else {
-            2
-        };
-        let nodelay = if settings.smart_packets { 1u32 } else { 0u32 };
+        let ack_freq = settings.latency.clamp(1, 255);
         write_reg_dword(&iface_key, "TcpAckFrequency", ack_freq)?;
         write_reg_dword(&iface_key, "TcpDelAckTicks", settings.packets_delay.min(6))?;
-        write_reg_dword(&iface_key, "TCPNoDelay", nodelay)?;
+        write_reg_dword(&iface_key, "TCPNoDelay", 1)?;
         applied += 3;
 
         if let Some(mtu) = manual_mtu {
@@ -1152,16 +1148,15 @@ fn restore_windows_defaults_netsh() {
     }
 }
 
-fn apply_minecraft_qos_policies(settings: &NetworkSettings, nic: Option<&NicInfo>) -> Vec<String> {
+fn apply_minecraft_qos_policies(settings: &NetworkSettings) -> Vec<String> {
     remove_minecraft_qos_policies();
-    let throttle_bytes_per_sec = if settings.responsiveness < 100 {
-        let link_bps = nic.map(|n| n.link_speed_bps).unwrap_or(1_000_000_000);
-        let target_bps = (link_bps / 100).saturating_mul(settings.responsiveness as u64);
-        let bytes_per_sec = (target_bps / 8).max(65_536);
-        bytes_per_sec.to_string()
-    } else {
-        "-1".to_owned()
-    };
+    // At 100 (No Limit), no QoS throttle policy is applied.
+    // Below 100, exact 1:1 formula: responsiveness * 100,000,000 bits/sec = responsiveness * 12,500,000 bytes/sec, DSCP 63.
+    let resp = settings.responsiveness.clamp(1, 100);
+    if resp >= 100 {
+        return Vec::new();
+    }
+    let throttle_bytes_per_sec = ((resp as u64) * 12_500_000).to_string();
 
     let policies = [
         ("OpenGhast-Minecraft-Java", "javaw.exe"),
