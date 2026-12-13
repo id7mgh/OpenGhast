@@ -105,6 +105,7 @@ pub struct RollbackSnapshot {
 #[derive(Debug, Clone)]
 pub struct ApplyOutcome {
     pub discovered_mtu: Option<u32>,
+    #[allow(dead_code)]
     pub adapter_restarted: bool,
     pub notes: Vec<String>,
 }
@@ -1071,6 +1072,7 @@ pub fn stop_and_restore(state_dir: &Path, allow_adapter_restart: bool) -> Result
 
     remove_minecraft_qos_policies();
     set_minecraft_process_priority(false);
+    let _ = run_hidden("ipconfig", &["/flushdns"]);
     restored += 2;
 
     if allow_adapter_restart {
@@ -1150,17 +1152,19 @@ fn restore_windows_defaults_netsh() {
 
 fn apply_minecraft_qos_policies(settings: &NetworkSettings) -> Vec<String> {
     remove_minecraft_qos_policies();
-    // At 100 (No Limit), no QoS throttle policy is applied.
-    // Below 100: responsiveness * 100,000,000 bits/sec = responsiveness * 12,500,000 bytes/sec, DSCP 63.
+    // At 100 (No Limit): apply DSCP 63 priority with no throttle (-1).
+    // Below 100: apply DSCP 63 + throttle (responsiveness * 100,000,000 bits/sec = responsiveness * 12,500,000 bytes/sec).
     let resp = settings.responsiveness.clamp(1, 100);
-    if resp >= 100 {
-        return Vec::new();
-    }
-    let throttle_bytes_per_sec = ((resp as u64) * 12_500_000).to_string();
+    let throttle_bytes_per_sec = if resp >= 100 {
+        "-1".to_owned()
+    } else {
+        ((resp as u64) * 12_500_000).to_string()
+    };
 
     let policies = [
         ("OpenGhast-Minecraft-Java", "javaw.exe"),
         ("OpenGhast-Minecraft", "minecraft.exe"),
+        ("OpenGhast-Minecraft-Port", "*"),
     ];
     let mut created = Vec::new();
     let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
@@ -1189,6 +1193,7 @@ fn remove_minecraft_qos_policies() {
     for name in [
         "OpenGhast-Minecraft-Java",
         "OpenGhast-Minecraft",
+        "OpenGhast-Minecraft-Port",
         "MinecraftQoS-Java",
         "MinecraftQoS-Bedrock",
     ] {
