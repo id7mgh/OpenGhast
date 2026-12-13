@@ -1,9 +1,24 @@
 <p align="center">
-  <img src="assets/readme-logo.png" alt="OpenGhast" width="280" />
+  <img src="assets/readme-logo.png" alt="OpenGhast" width="260" />
 </p>
 
 <p align="center">
-  Free, open-source Windows network optimizer built in <strong>100% Rust</strong>. A lightweight alternative to Ghast.io.
+  <strong>Free, open-source Windows network optimizer built in 100% Rust. A lightweight alternative to Ghast.io.</strong>
+</p>
+
+<p align="center">
+  <a href="https://openghast.pages.dev">Website</a> &middot;
+  <a href="https://github.com/id7mgh/OpenGhast/releases/latest/download/OpenGhast.exe">Download</a> &middot;
+  <a href="https://github.com/id7mgh/OpenGhast/releases">Releases</a> &middot;
+  <a href="https://github.com/id7mgh/OpenGhast/tree/old">Legacy Batch</a>
+</p>
+
+<p align="center">
+  <a href="https://github.com/id7mgh/OpenGhast/releases"><img src="https://img.shields.io/github/downloads/id7mgh/OpenGhast/total?style=flat&color=brightgreen" alt="Downloads" /></a>
+  <a href="https://github.com/id7mgh/OpenGhast/releases/latest"><img src="https://img.shields.io/github/v/release/id7mgh/OpenGhast?style=flat&label=release&color=blue" alt="Latest Release" /></a>
+  <a href="https://github.com/id7mgh/OpenGhast"><img src="https://img.shields.io/github/languages/top/id7mgh/OpenGhast?style=flat&color=dea584&logo=rust&logoColor=white" alt="Top Language" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows-0078D6?style=flat&logo=windows&logoColor=white" alt="Platform Windows" />
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/id7mgh/OpenGhast?style=flat&color=brightgreen" alt="License" /></a>
 </p>
 
 <p align="center">
