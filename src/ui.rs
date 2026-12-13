@@ -1,5 +1,5 @@
 use crate::config::{APP_VERSION, AppConfig, NetworkSettings, import_ghast_dpapi_config};
-use crate::engine::{self, ApplyOutcome, MtuProbeOutcome, NicInfo};
+use crate::engine::{self, ApplyOutcome, MtuProbeOutcome, NicInfo, StopOutcome};
 use crate::icons::{self, UiIcon};
 use crate::install::{self, UpdateCheckResult};
 use crate::presets::{self, Preset};
@@ -25,7 +25,7 @@ const TAB_ANIM_SECS: f32 = 0.24;
 enum WorkerMsg {
     Applied(Result<ApplyOutcome, String>),
     Stopped {
-        result: Result<usize, String>,
+        result: Result<StopOutcome, String>,
         quit_after: bool,
     },
     MtuDetected(Option<MtuProbeOutcome>),
@@ -106,7 +106,10 @@ pub struct OpenGhastApp {
     install_dir_input: String,
     install_desktop_shortcut: bool,
     confirm_adapter_restart: Option<PendingAction>,
+    confirm_stop: bool,
+    confirm_close_running: bool,
     confirm_restore_defaults: bool,
+    logs: Vec<String>,
 
     // Theme cache
     themes: Vec<Theme>,
@@ -197,6 +200,17 @@ impl OpenGhastApp {
             && !running_installed
             && cfg.dismissed_install_fingerprint.as_deref() != Some(exe_fingerprint.as_str());
 
+        let init_log = if let Some(nic) = &primary_nic {
+            format!(
+                "[{}] OpenGhast v{APP_VERSION} ready ({}, MTU {})",
+                local_hms(),
+                nic.friendly_name,
+                nic.mtu
+            )
+        } else {
+            format!("[{}] OpenGhast v{APP_VERSION} ready", local_hms())
+        };
+
         Self {
             config_dir,
             state_dir,
@@ -230,7 +244,10 @@ impl OpenGhastApp {
             install_dir_input,
             install_desktop_shortcut: true,
             confirm_adapter_restart: None,
+            confirm_stop: false,
+            confirm_close_running: false,
             confirm_restore_defaults: false,
+            logs: vec![init_log],
             themes,
             theme_dirty: true,
             logo_tex: None,
@@ -343,6 +360,14 @@ impl OpenGhastApp {
                 "OpenGhast: Stopped"
             };
             tray.set_tooltip(tip);
+        }
+    }
+
+    fn push_log(&mut self, line: impl AsRef<str>) {
+        self.logs.push(format!("[{}] {}", local_hms(), line.as_ref()));
+        if self.logs.len() > 400 {
+            let drain = self.logs.len() - 400;
+            self.logs.drain(0..drain);
         }
     }
 
@@ -495,7 +520,11 @@ impl OpenGhastApp {
                 }
                 TrayEvent::Menu("quit") => {
                     if self.cfg.running {
-                        self.spawn_stop(false, true);
+                        self.wants_show = true;
+                        self.hide_intent = false;
+                        self.confirm_close_running = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     } else {
                         self.quit_requested = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -521,6 +550,9 @@ impl OpenGhastApp {
                             rtt_ms: 0,
                         });
                     }
+                    for line in &out.logs {
+                        self.push_log(line);
+                    }
                     self.cfg.last_run_settings = Some(self.cfg.settings.clone());
                     self.save_cfg();
                     self.sync_tray_labels();
@@ -532,11 +564,16 @@ impl OpenGhastApp {
                     self.status_notice = Some((false, msg));
                 }
                 WorkerMsg::Applied(Err(err)) => {
+                    self.push_log(format!("[ERR] Apply failed: {err}"));
                     self.status_notice = Some((true, err));
                 }
                 WorkerMsg::Stopped { result, quit_after } => {
                     match result {
-                        Ok(_) => {
+                        Ok(out) => {
+                            let _ = out.restored;
+                            for line in &out.logs {
+                                self.push_log(line);
+                            }
                             self.cfg.running = false;
                             self.cfg.last_run_settings = None;
                             self.save_cfg();
@@ -545,6 +582,7 @@ impl OpenGhastApp {
                                 Some((false, "Network tweaks restored.".to_owned()));
                         }
                         Err(err) => {
+                            self.push_log(format!("[ERR] Restore failed: {err}"));
                             self.status_notice = Some((true, err));
                         }
                     }
@@ -947,15 +985,17 @@ impl OpenGhastApp {
             .stroke(egui::Stroke::new(1.0, t.border));
 
         frame.show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                if self.busy {
-                    ui.add(Tag::info(&self.busy_label));
-                } else if self.cfg.running {
-                    ui.add(Tag::success("Running"));
-                } else {
-                    ui.add(Tag::new("Stopped"));
-                }
+            ui.allocate_ui_with_layout(
+                egui::vec2(ui.available_width(), 34.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    if self.busy {
+                        ui.add(Tag::info(&self.busy_label));
+                    } else if self.cfg.running {
+                        ui.add(Tag::success("Running"));
+                    } else {
+                        ui.add(Tag::new("Stopped"));
+                    }
 
                 ui.add_space(10.0);
                 // Auto-clear bottom-left status notices 5 seconds after completion.
@@ -1002,7 +1042,7 @@ impl OpenGhastApp {
                             .add_enabled(!self.busy, Button::destructive("Stop").height(34.0))
                             .clicked()
                         {
-                            self.spawn_stop(true, false);
+                            self.confirm_stop = true;
                         }
                         if self.cfg.is_dirty() {
                             ui.add_space(8.0);
@@ -1801,6 +1841,19 @@ impl OpenGhastApp {
                         }
                     });
                 });
+
+                if self.cfg.is_dirty() {
+                    ui.add_space(4.0);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            egui::RichText::new(
+                                "Settings changed. Stop and Run again to apply.",
+                            )
+                            .size(13.5)
+                            .color(t.danger.background),
+                        );
+                    });
+                }
             });
 
         if changed {
@@ -2206,6 +2259,71 @@ impl OpenGhastApp {
                                 );
                             });
                         });
+
+                        GroupBox::new().title("Logs").show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 8.0;
+                            let log_bg = if self.cfg.dark_mode {
+                                egui::Color32::from_rgb(14, 14, 15)
+                            } else {
+                                egui::Color32::from_rgb(244, 244, 246)
+                            };
+                            egui::Frame::NONE
+                                .fill(log_bg)
+                                .corner_radius(egui::CornerRadius::same(6))
+                                .inner_margin(egui::Margin::same(8))
+                                .stroke(egui::Stroke::new(1.0, t.border))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    egui::ScrollArea::vertical()
+                                        .id_salt("og_logs_scroll")
+                                        .max_height(132.0)
+                                        .min_scrolled_height(132.0)
+                                        .stick_to_bottom(true)
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            if self.logs.is_empty() {
+                                                ui.label(
+                                                    egui::RichText::new("No activity yet.")
+                                                        .font(egui::FontId::monospace(11.5))
+                                                        .color(t.muted_foreground),
+                                                );
+                                            } else {
+                                                for entry in &self.logs {
+                                                    let col = if entry.contains("[ERR]") {
+                                                        t.danger.background
+                                                    } else if entry.contains("[WARN]") {
+                                                        egui::Color32::from_rgb(234, 179, 8)
+                                                    } else if entry.contains("[DONE]") {
+                                                        egui::Color32::from_rgb(34, 197, 94)
+                                                    } else {
+                                                        t.muted_foreground
+                                                    };
+                                                    ui.label(
+                                                        egui::RichText::new(entry)
+                                                            .font(egui::FontId::monospace(11.0))
+                                                            .color(col),
+                                                    );
+                                                }
+                                            }
+                                        });
+                                });
+                            ui.horizontal(|ui| {
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if ui.add(Button::ghost("Clear").small()).clicked() {
+                                            self.logs.clear();
+                                        }
+                                        if ui.add(Button::new("Copy").small()).clicked() {
+                                            let all = self.logs.join("\n");
+                                            ui.ctx().copy_text(all);
+                                            self.status_notice =
+                                                Some((false, "Logs copied.".to_owned()));
+                                        }
+                                    },
+                                );
+                            });
+                        });
                     });
                 });
                 });
@@ -2474,15 +2592,13 @@ impl OpenGhastApp {
             }
         }
 
-        // Network tweaks reconnect confirmation modal
+        // Start network tweaks simple confirmation modal
         if let Some(_pending) = self.confirm_adapter_restart {
             let mut open = true;
             let mut confirm = false;
             Dialog::new("nic_restart_dlg")
-                .title("Apply Network Tweaks")
-                .description(
-                    "Your connection will briefly reconnect (~2s) to apply these network tweaks.",
-                )
+                .title("Start Network Tweaks?")
+                .description("Your internet may briefly reconnect.")
                 .footer(|ui| {
                     if ui.add(Button::primary("Continue")).clicked() {
                         confirm = true;
@@ -2499,6 +2615,44 @@ impl OpenGhastApp {
             } else if !open {
                 self.confirm_adapter_restart = None;
             }
+        }
+
+        // Stop network tweaks simple confirmation modal
+        let mut stop_confirmed = false;
+        Dialog::new("stop_tweaks_dlg")
+            .title("Stop Network Tweaks?")
+            .description("This will stop tweaks and restore your network settings.")
+            .footer(|ui| {
+                if ui.add(Button::destructive("Stop")).clicked() {
+                    stop_confirmed = true;
+                    ui.close();
+                }
+                if ui.add(Button::new("Cancel")).clicked() {
+                    ui.close();
+                }
+            })
+            .show(ctx, &mut self.confirm_stop, |_| {});
+        if stop_confirmed {
+            self.spawn_stop(true, false);
+        }
+
+        // Closing app while tweaks are still running modal
+        let mut stop_and_exit = false;
+        Dialog::new("close_while_running_dlg")
+            .title("Tweaks Still Running")
+            .description("You need to stop network tweaks before closing.")
+            .footer(|ui| {
+                if ui.add(Button::destructive("Stop & Exit")).clicked() {
+                    stop_and_exit = true;
+                    ui.close();
+                }
+                if ui.add(Button::new("Cancel")).clicked() {
+                    ui.close();
+                }
+            })
+            .show(ctx, &mut self.confirm_close_running, |_| {});
+        if stop_and_exit {
+            self.spawn_stop(true, true);
         }
 
         // Restore Windows defaults modal
@@ -2526,6 +2680,8 @@ impl OpenGhastApp {
             || self.show_create_preset
             || self.rename_preset_id.is_some()
             || self.confirm_adapter_restart.is_some()
+            || self.confirm_stop
+            || self.confirm_close_running
             || self.confirm_restore_defaults
         {
             Self::draw_modal_drag_strip(ctx);
@@ -2548,6 +2704,15 @@ impl OpenGhastApp {
             });
         ctx.move_to_top(area.response.layer_id);
     }
+}
+
+fn local_hms() -> String {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+
+    let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut st) };
+    format!("{:02}:{:02}:{:02}", st.wHour, st.wMinute, st.wSecond)
 }
 
 fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
@@ -2582,7 +2747,7 @@ impl eframe::App for AppWindow {
                 self.0.hide_intent = true;
             } else if self.0.cfg.running {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.0.spawn_stop(false, true);
+                self.0.confirm_close_running = true;
             }
         }
     }

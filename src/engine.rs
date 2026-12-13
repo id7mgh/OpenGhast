@@ -108,6 +108,13 @@ pub struct ApplyOutcome {
     #[allow(dead_code)]
     pub adapter_restarted: bool,
     pub notes: Vec<String>,
+    pub logs: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct StopOutcome {
+    pub restored: usize,
+    pub logs: Vec<String>,
 }
 
 /// Runs a Windows CLI binary (`netsh.exe`) silently with zero console window or PowerShell spawn.
@@ -775,7 +782,10 @@ pub fn apply_optimizations(
 
     let mut applied = 0usize;
     let mut notes = Vec::new();
+    let mut logs = Vec::new();
     let mut needs_restart = false;
+
+    logs.push("Starting network optimizations...".to_owned());
 
     // 1. Netsh TCP Global & Heuristics
     let tuning = tuning_to_netsh(&settings.tuning);
@@ -804,6 +814,9 @@ pub fn apply_optimizations(
             applied += 1;
         }
     }
+    logs.push(format!(
+        "[OK] TCP Global: autotuning={tuning}, ecn={ecn}, rss=enabled, rsc=enabled, rto=2000"
+    ));
 
     // 2. Congestion Provider (with CUBIC fallback if build rejects CTCP/BBR2)
     let req_cong = normalize_congestion(&settings.congestion_provider);
@@ -823,6 +836,9 @@ pub fn apply_optimizations(
             "{} is not supported on this Windows build; fell back to CUBIC.",
             req_cong.to_uppercase()
         ));
+        logs.push(format!(
+            "[WARN] Congestion {req_cong} unsupported -> fell back to cubic"
+        ));
         for tpl in ["internet", "datacenter", "compat"] {
             let t_arg = format!("template={tpl}");
             let _ = run_hidden(
@@ -830,6 +846,8 @@ pub fn apply_optimizations(
                 &["int", "tcp", "set", "supplemental", &t_arg, "congestionprovider=cubic"],
             );
         }
+    } else {
+        logs.push(format!("[OK] Congestion provider: {req_cong}"));
     }
 
     // 3. Global TCP/IP Stack, Connection Profile & System Memory/Telemetry Registry
@@ -865,6 +883,9 @@ pub fn apply_optimizations(
     let _ = write_reg_dword(DATA_COLLECTION_SUBKEY, "AllowTelemetry", 0);
     let _ = write_reg_dword(DATA_COLLECTION_SUBKEY, "DoNotShowFeedbackNotifications", 1);
     applied += 5;
+    logs.push(format!(
+        "[OK] TCP/IP & System: profile={conn}, DefaultTTL={default_ttl}, LanmanSize=3, PagingExec=1"
+    ));
 
     // 4. Multimedia Network Priority & QoS Policy (pure registry)
     // 0 -> SystemResponsiveness=0 & NetworkThrottlingIndex=0xFFFFFFFF;
@@ -876,10 +897,22 @@ pub fn apply_optimizations(
     write_reg_dword(PSCHED_SUBKEY, "NonBestEffortLimit", 0)?;
     write_reg_sz(TCPIP_QOS_SUBKEY, "Do not use NLA", "1")?;
     applied += 4;
+    logs.push(format!(
+        "[OK] Network Priority: SystemResponsiveness={net_prio}, ThrottlingIndex=0x{throttle_idx:X}"
+    ));
 
     let created_qos = apply_minecraft_qos_policies(settings);
     snapshot.qos_policies_created = created_qos;
     applied += snapshot.qos_policies_created.len();
+    let qos_cap = if settings.responsiveness >= 100 {
+        "No Limit".to_owned()
+    } else {
+        format!("{} Mbps", (settings.responsiveness as u64) * 100)
+    };
+    logs.push(format!(
+        "[OK] QoS DSCP 63 (port 25565): {} policies ({qos_cap})",
+        snapshot.qos_policies_created.len()
+    ));
 
     // 5. DNS Resolution Priority, DNS Cache & Flush (always applied) + Packet Optimization (BITS host priority)
     let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "LocalPriority", 4);
@@ -891,16 +924,19 @@ pub fn apply_optimizations(
     let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NetFailureCacheTime", 0);
     let _ = run_hidden("ipconfig", &["/flushdns"]);
     applied += 7;
+    logs.push("[OK] DNS priority, negative cache=0, and DNS cache flushed".to_owned());
 
     if settings.smart_packets {
+        let (bits_snap, bits_msg) = boost_bits_service_host_priority();
         if snapshot.bits_host_priority.is_none() {
-            if let Some(snap) = boost_bits_service_host_priority() {
+            if let Some(snap) = bits_snap {
                 snapshot.bits_host_priority = Some(snap);
             }
-        } else {
-            let _ = boost_bits_service_host_priority();
         }
+        logs.push(bits_msg);
         applied += 1;
+    } else {
+        logs.push("[SKIP] BITS priority (Packet Optimization off)".to_owned());
     }
 
     // 6. Competitive / Low-Latency compatibility services (keeps screenshare-checked services active)
@@ -909,6 +945,7 @@ pub fn apply_optimizations(
         if snapshot.services.is_empty() {
             snapshot.services = svc_snaps;
         }
+        logs.push("[OK] Low-Latency Mode compatibility services verified".to_owned());
         applied += 1;
     }
 
@@ -924,6 +961,11 @@ pub fn apply_optimizations(
         write_reg_dword(&iface_key, "TcpDelAckTicks", settings.packets_delay.min(6))?;
         write_reg_dword(&iface_key, "TCPNoDelay", 1)?;
         applied += 3;
+        logs.push(format!(
+            "[OK] NIC {}: TcpAckFrequency={ack_freq}, TcpDelAckTicks={}, TCPNoDelay=1",
+            nic.friendly_name,
+            settings.packets_delay.min(6)
+        ));
 
         if let Some(mtu) = manual_mtu {
             if mtu != nic.mtu {
@@ -944,16 +986,21 @@ pub fn apply_optimizations(
                 snapshot.mtu_changed = true;
                 needs_restart = true;
                 applied += 1;
+                logs.push(format!("[OK] Manual MTU set to {mtu}"));
             }
+        } else {
+            logs.push("[OK] MTU: Automatic".to_owned());
         }
 
         // 8. NIC Power Saving (*EEE / *FlowControl / GreenEthernet) disabled when enabled in UI
         if settings.network_power_saving {
+            let mut pwr_keys = Vec::new();
             if let Some(class_key) = &nic.class_subkey {
                 if nic.eee_supported {
                     let _ = write_reg_sz(class_key, "*EEE", "0");
                     needs_restart = true;
                     applied += 1;
+                    pwr_keys.push("*EEE");
                 }
                 for key_name in [
                     "*FlowControl",
@@ -976,8 +1023,15 @@ pub fn apply_optimizations(
                         }
                         needs_restart = true;
                         applied += 1;
+                        pwr_keys.push(key_name);
                     }
                 }
+            }
+            if !pwr_keys.is_empty() {
+                logs.push(format!(
+                    "[OK] Network Power Saving disabled: {}",
+                    pwr_keys.join(", ")
+                ));
             }
         }
     }
@@ -985,6 +1039,7 @@ pub fn apply_optimizations(
     // 9. Priority Mode (native Win32 process priority for running Minecraft)
     if settings.ghast_priority_mode {
         set_minecraft_process_priority(true);
+        logs.push("[OK] Game process priority boost applied".to_owned());
         applied += 1;
     }
 
@@ -998,25 +1053,29 @@ pub fn apply_optimizations(
         if let Some(nic) = &nic {
             if !nic.is_virtual && restart_adapter_native(&nic.friendly_name) {
                 adapter_restarted = true;
+                logs.push(format!("[OK] Reconnected {} to apply changes", nic.friendly_name));
             }
         }
     }
 
-    let _ = applied;
+    logs.push(format!("[DONE] Applied {applied} network tweaks."));
     Ok(ApplyOutcome {
         discovered_mtu,
         adapter_restarted,
         notes,
+        logs,
     })
 }
 
 /// Restores every captured baseline value cleanly and removes QoS policies & process boosts.
-pub fn stop_and_restore(state_dir: &Path, allow_adapter_restart: bool) -> Result<usize, String> {
+pub fn stop_and_restore(state_dir: &Path, allow_adapter_restart: bool) -> Result<StopOutcome, String> {
     if !is_elevated() {
         return Err("Administrator privileges are required to restore settings.".to_owned());
     }
     let snap_file = snapshot_path(state_dir);
     let mut restored = 0usize;
+    let mut logs = Vec::new();
+    logs.push("Restoring original Windows network settings...".to_owned());
 
     let mut nic_to_restart: Option<String> = None;
 
@@ -1027,15 +1086,25 @@ pub fn stop_and_restore(state_dir: &Path, allow_adapter_restart: bool) -> Result
                     restore_reg_snap(entry);
                     restored += 1;
                 }
+                logs.push(format!("[OK] Restored {} registry entries", snap.registry.len()));
                 restore_netsh(&snap.netsh);
+                logs.push("[OK] Restored netsh TCP/IP and congestion settings".to_owned());
                 restored += 8;
 
                 if let Some(bits_snap) = &snap.bits_host_priority {
                     restore_process_priority_snap(bits_snap);
+                    logs.push(format!(
+                        "[OK] Restored BITS host priority (PID {})",
+                        bits_snap.pid
+                    ));
                     restored += 1;
                 }
                 if !snap.services.is_empty() {
                     restore_captured_services(&snap.services);
+                    logs.push(format!(
+                        "[OK] Restored {} Windows service states",
+                        snap.services.len()
+                    ));
                     restored += snap.services.len();
                 }
 
@@ -1054,6 +1123,7 @@ pub fn stop_and_restore(state_dir: &Path, allow_adapter_restart: bool) -> Result
                                 "store=persistent",
                             ],
                         );
+                        logs.push(format!("[OK] Restored MTU to {orig_mtu}"));
                     }
                     if snap.adapter_restart_needed {
                         nic_to_restart = Some(name.clone());
@@ -1067,21 +1137,26 @@ pub fn stop_and_restore(state_dir: &Path, allow_adapter_restart: bool) -> Result
         restore_windows_defaults_netsh();
         let _ = write_reg_dword(MM_PROFILE_SUBKEY, "NetworkThrottlingIndex", 10);
         let _ = write_reg_dword(MM_PROFILE_SUBKEY, "SystemResponsiveness", 20);
+        logs.push("[OK] Restored default Windows TCP/IP and multimedia settings".to_owned());
         restored += 10;
     }
 
     remove_minecraft_qos_policies();
     set_minecraft_process_priority(false);
     let _ = run_hidden("ipconfig", &["/flushdns"]);
+    logs.push("[OK] Removed QoS policies, reset process priority, flushed DNS".to_owned());
     restored += 2;
 
     if allow_adapter_restart {
         if let Some(name) = nic_to_restart {
-            let _ = restart_adapter_native(&name);
+            if restart_adapter_native(&name) {
+                logs.push(format!("[OK] Reconnected {name} to finalize restore"));
+            }
         }
     }
 
-    Ok(restored)
+    logs.push("[DONE] Network tweaks stopped and restored.".to_owned());
+    Ok(StopOutcome { restored, logs })
 }
 
 fn restore_netsh(ns: &NetshSnapshot) {
@@ -1325,24 +1400,55 @@ fn get_process_creation_time(hproc: windows_sys::Win32::Foundation::HANDLE) -> O
     Some(((creation.dwHighDateTime as u64) << 32) | (creation.dwLowDateTime as u64))
 }
 
-/// Ensures `BITS` is running and boosts its service-host (`svchost.exe`) priority to `High`,
-/// returning `(pid, creation_time, original_class)` so Stop restores only the exact same process.
-fn boost_bits_service_host_priority() -> Option<ProcessPrioritySnap> {
+fn priority_class_name(cls: u32) -> &'static str {
+    match cls {
+        0x0000_0040 => "Idle",
+        0x0000_4000 => "BelowNormal",
+        0x0000_0020 => "Normal",
+        0x0000_8000 => "AboveNormal",
+        0x0000_0080 => "High",
+        0x0000_0100 => "Realtime",
+        _ => "Unknown",
+    }
+}
+
+/// Ensures `BITS` is running (polling up to 2.5s if stopped/disabled) and boosts its
+/// service-host (`svchost.exe`) priority to `High`, returning the rollback snapshot and a log line.
+fn boost_bits_service_host_priority() -> (Option<ProcessPrioritySnap>, String) {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::Threading::{
         GetPriorityClass, HIGH_PRIORITY_CLASS, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         PROCESS_SET_INFORMATION, SetPriorityClass,
     };
 
-    let (mut pid, running) = query_service_pid_and_running("BITS")?;
+    let Some((mut pid, running)) = query_service_pid_and_running("BITS") else {
+        return (None, "[WARN] BITS service not found".to_owned());
+    };
     if !running || pid == 0 {
-        let _ = run_hidden("sc.exe", &["start", "BITS"]);
-        std::thread::sleep(std::time::Duration::from_millis(300));
-        let (new_pid, now_running) = query_service_pid_and_running("BITS")?;
-        if !now_running || new_pid == 0 {
-            return None;
+        // If BITS is Disabled (Start=4), switch to demand so it can start cleanly.
+        if let Some(snap) = capture_service_snap("BITS") {
+            if snap.start_type == 4 {
+                let _ = run_hidden("sc.exe", &["config", "BITS", "start=", "demand"]);
+            }
         }
-        pid = new_pid;
+        let _ = run_hidden("sc.exe", &["start", "BITS"]);
+        let mut started = false;
+        for _ in 0..16 {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            if let Some((new_pid, now_running)) = query_service_pid_and_running("BITS") {
+                if now_running && new_pid != 0 {
+                    pid = new_pid;
+                    started = true;
+                    break;
+                }
+            }
+        }
+        if !started {
+            return (
+                None,
+                "[WARN] BITS service did not start within timeout".to_owned(),
+            );
+        }
     }
 
     let hproc = unsafe {
@@ -1353,21 +1459,36 @@ fn boost_bits_service_host_priority() -> Option<ProcessPrioritySnap> {
         )
     };
     if hproc.is_null() {
-        return None;
+        return (
+            None,
+            format!("[WARN] BITS host (PID {pid}): cannot open process"),
+        );
     }
     let creation_time = get_process_creation_time(hproc).unwrap_or(0);
     let original_class = unsafe { GetPriorityClass(hproc) };
     let ok = unsafe { SetPriorityClass(hproc, HIGH_PRIORITY_CLASS) } != 0;
+    let verified = unsafe { GetPriorityClass(hproc) };
     unsafe { CloseHandle(hproc) };
 
     if ok && original_class != 0 {
-        Some(ProcessPrioritySnap {
-            pid,
-            creation_time,
-            original_class,
-        })
+        let msg = format!(
+            "[OK] BITS host priority (PID {pid}): {} -> {}",
+            priority_class_name(original_class),
+            priority_class_name(verified)
+        );
+        (
+            Some(ProcessPrioritySnap {
+                pid,
+                creation_time,
+                original_class,
+            }),
+            msg,
+        )
     } else {
-        None
+        (
+            None,
+            format!("[WARN] BITS host (PID {pid}): SetPriorityClass failed"),
+        )
     }
 }
 
