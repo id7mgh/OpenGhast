@@ -35,6 +35,8 @@ pub struct NetworkSettings {
     pub ghast_priority_mode: bool,
     #[serde(default = "default_true")]
     pub network_power_saving: bool,
+    #[serde(default)]
+    pub system_optimizations: bool,
 }
 
 fn default_true() -> bool {
@@ -60,18 +62,19 @@ impl Default for NetworkSettings {
     fn default() -> Self {
         Self {
             smart_packets: true,
-            latency: 1,
-            responsiveness: 100,
-            tuning: "disabled".to_owned(),
+            latency: default_latency(),
+            responsiveness: default_responsiveness(),
+            tuning: default_tuning(),
             is_connection_stable: true,
-            connection_type: "fiber".to_owned(),
+            connection_type: default_conn_type(),
             competitive_mode: true,
             mtu: 0,
             packets_delay: 0,
             network_priority: 0,
-            congestion_provider: "newreno".to_owned(),
+            congestion_provider: default_congestion(),
             ghast_priority_mode: true,
             network_power_saving: true,
+            system_optimizations: false,
         }
     }
 }
@@ -200,8 +203,8 @@ impl Default for AppConfig {
 impl AppConfig {
     pub fn load_or_create(config_dir: &Path) -> Self {
         let path = config_dir.join("config.json");
-        if let Ok(raw) = fs::read_to_string(&path) {
-            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
+        if let Ok(raw) = fs::read_to_string(&path)
+            && let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&raw) {
                 cfg.settings.normalize();
                 if cfg.settings.mtu >= 576 {
                     cfg.manual_mtu_value = cfg.settings.mtu;
@@ -217,16 +220,12 @@ impl AppConfig {
                 }
                 return cfg;
             }
-        }
-        // First run: try migrating legacy OpenGhast config.ini or Ghast DPAPI config seamlessly.
+        // First run: try migrating legacy OpenGhast config.ini seamlessly.
         let mut cfg = Self::default();
-        if let Some(legacy_ini) = legacy_openghast_ini_path() {
-            if let Ok(imported) = parse_openghast_ini(&legacy_ini) {
+        if let Some(legacy_ini) = legacy_openghast_ini_path()
+            && let Ok(imported) = parse_openghast_ini(&legacy_ini) {
                 cfg.settings = imported;
             }
-        } else if let Ok(imported) = import_ghast_dpapi_config() {
-            cfg.settings = imported;
-        }
         cfg.settings.normalize();
         if cfg.settings.mtu >= 576 {
             cfg.manual_mtu_value = cfg.settings.mtu;
@@ -261,81 +260,6 @@ impl AppConfig {
             None => false,
         }
     }
-}
-
-/// Ghast's on-disk DPAPI config envelope (`%LOCALAPPDATA%\Ghast\config.local.dpapi`).
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct GhastLocalEnvelope {
-    settings: NetworkSettings,
-}
-
-/// Reads `%LOCALAPPDATA%\Ghast\config.local.dpapi` natively via Win32 `CryptUnprotectData`.
-pub fn import_ghast_dpapi_config() -> Result<NetworkSettings, String> {
-    let local_app = std::env::var_os("LOCALAPPDATA")
-        .ok_or_else(|| "LOCALAPPDATA not set".to_owned())?;
-    let path = PathBuf::from(local_app).join("Ghast").join("config.local.dpapi");
-    if !path.is_file() {
-        return Err("No Ghast config found on this PC.".to_owned());
-    }
-    let encrypted = fs::read(&path).map_err(|e| format!("Cannot read Ghast config: {e}"))?;
-    let decrypted = dpapi_unprotect_ghast(&encrypted)?;
-    let text = String::from_utf8(decrypted)
-        .map_err(|e| format!("Invalid UTF-8 in Ghast config: {e}"))?;
-    let mut env: GhastLocalEnvelope = serde_json::from_str(&text)
-        .map_err(|e| format!("Invalid JSON in Ghast config: {e}"))?;
-    env.settings.normalize();
-    Ok(env.settings)
-}
-
-#[cfg(target_os = "windows")]
-fn dpapi_unprotect_ghast(data: &[u8]) -> Result<Vec<u8>, String> {
-    use windows_sys::Win32::Foundation::LocalFree;
-    use windows_sys::Win32::Security::Cryptography::{
-        CRYPT_INTEGER_BLOB, CRYPTPROTECT_UI_FORBIDDEN, CryptUnprotectData,
-    };
-
-    // Entropy observed in Ghast.Core.dll's DataProtectionService.
-    const ENTROPY: [u8; 8] = [0x12, 0x34, 0x56, 0x78, 0x90, 0xAB, 0xCD, 0xEF];
-
-    let in_blob = CRYPT_INTEGER_BLOB {
-        cbData: data.len() as u32,
-        pbData: data.as_ptr() as *mut u8,
-    };
-    let mut entropy_blob = CRYPT_INTEGER_BLOB {
-        cbData: ENTROPY.len() as u32,
-        pbData: ENTROPY.as_ptr() as *mut u8,
-    };
-    let mut out_blob = CRYPT_INTEGER_BLOB {
-        cbData: 0,
-        pbData: std::ptr::null_mut(),
-    };
-
-    let ok = unsafe {
-        CryptUnprotectData(
-            &in_blob,
-            std::ptr::null_mut(),
-            &mut entropy_blob,
-            std::ptr::null_mut(),
-            std::ptr::null_mut(),
-            CRYPTPROTECT_UI_FORBIDDEN,
-            &mut out_blob,
-        )
-    };
-    if ok == 0 || out_blob.pbData.is_null() {
-        return Err("Could not decrypt Ghast config (different Windows user or corrupt file).".to_owned());
-    }
-    let slice = unsafe { std::slice::from_raw_parts(out_blob.pbData, out_blob.cbData as usize) };
-    let result = slice.to_vec();
-    unsafe {
-        LocalFree(out_blob.pbData as _);
-    }
-    Ok(result)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn dpapi_unprotect_ghast(_data: &[u8]) -> Result<Vec<u8>, String> {
-    Err("DPAPI is Windows-only.".to_owned())
 }
 
 pub fn legacy_openghast_ini_path() -> Option<PathBuf> {

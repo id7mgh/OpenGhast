@@ -20,29 +20,53 @@ const DIRS: DirApp = DirApp {
     ..DirApp::new("openghast", "org", "openghast", "OpenGhast")
 };
 
-/// Resolves config & state directories without using `%APPDATA%`:
-/// - Installed (`C:\Program Files\OpenGhast\OpenGhast.exe`): stores everything in `C:\Program Files\OpenGhast`.
-/// - Portable (`openghast-portable.txt` next to exe): stores everything beside `OpenGhast.exe`.
-/// - Standalone (downloaded exe before installing): uses `C:\Program Files\OpenGhast` if already installed,
-///   otherwise beside the executable.
+fn is_dir_writable(dir: &std::path::Path) -> bool {
+    if std::fs::create_dir_all(dir).is_err() {
+        return false;
+    }
+    let probe = dir.join(format!(".og_write_probe_{}", std::process::id()));
+    match std::fs::write(&probe, b"ok") {
+        Ok(()) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Resolves config & state directories:
+/// - Installed (`C:\Program Files\OpenGhast\OpenGhast.exe`): stores files in the install folder
+///   when writable (elevated), with automatic fallback + migration to `%ProgramData%\OpenGhast`.
+/// - Portable (`openghast-portable.txt` next to exe): stores files beside `OpenGhast.exe`.
+/// - Standalone (downloaded exe before installing): uses installed folder if present, else beside exe.
 fn resolve_dirs() -> (PathBuf, PathBuf, bool) {
     let exe_dir = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    if install::is_running_installed() {
-        let dir = install::installed_dir().unwrap_or(exe_dir);
-        return (dir.clone(), dir, false);
-    }
     if install::is_portable_here() {
         return (exe_dir.clone(), exe_dir, true);
     }
-    if install::is_installed_on_pc() {
-        if let Some(dir) = install::installed_dir() {
-            return (dir.clone(), dir, false);
+
+    if install::is_running_installed() || install::is_installed_on_pc() {
+        let inst_dir = install::installed_dir().unwrap_or_else(|| exe_dir.clone());
+        if is_dir_writable(&inst_dir) {
+            return (inst_dir.clone(), inst_dir, false);
+        }
+        if let Some(pd_dir) = install::fallback_program_data_dir() {
+            let _ = std::fs::create_dir_all(&pd_dir);
+            for fname in ["config.json", "presets.json", "rollback_snapshot.json"] {
+                let dst = pd_dir.join(fname);
+                let src = inst_dir.join(fname);
+                if !dst.is_file() && src.is_file() {
+                    let _ = std::fs::copy(&src, &dst);
+                }
+            }
+            return (pd_dir.clone(), pd_dir, false);
         }
     }
+
     (exe_dir.clone(), exe_dir, false)
 }
 
@@ -73,14 +97,6 @@ fn run_self_test(config_dir: &std::path::Path) -> i32 {
         ns.autotuning, ns.rss, ns.congestion
     );
 
-    match config::import_ghast_dpapi_config() {
-        Ok(g) => println!(
-            "GHAST_DPAPI_OK latency={} resp={} tuning={} cong={}",
-            g.latency, g.responsiveness, g.tuning, g.congestion_provider
-        ),
-        Err(e) => println!("GHAST_DPAPI_SKIP={e}"),
-    }
-
     let defs = presets::default_presets();
     let json = serde_json::to_string(&defs).expect("serialize presets");
     let back: Vec<presets::Preset> = serde_json::from_str(&json).expect("deserialize presets");
@@ -95,6 +111,25 @@ fn run_self_test(config_dir: &std::path::Path) -> i32 {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+
+    // Native self-helper modes (zero PowerShell / zero CMD).
+    if let Some(pos) = args.iter().position(|a| a == "--finish-update") {
+        if let Some(target) = args.get(pos + 1) {
+            install::run_finish_update_helper(std::path::Path::new(target));
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--cleanup-dir") {
+        if let Some(dir) = args.get(pos + 1) {
+            install::run_cleanup_dir_helper(std::path::Path::new(dir));
+        }
+        return;
+    }
+    if let Some(pos) = args.iter().position(|a| a == "--cleanup-path")
+        && let Some(p) = args.get(pos + 1) {
+            install::spawn_cleanup_path_thread(PathBuf::from(p));
+        }
+
     let start_hidden = args
         .iter()
         .any(|a| a == "--start-hidden" || a == "--startup");
@@ -123,11 +158,12 @@ fn main() {
         match install::check_github_update() {
             Ok(info) => {
                 println!(
-                    "CURRENT={} LATEST={} AVAILABLE={} ASSET={}",
+                    "CURRENT={} LATEST={} AVAILABLE={} ASSET={} SHA256={}",
                     config::APP_VERSION,
                     info.latest_version,
                     info.update_available,
-                    info.download_url.as_deref().unwrap_or("none")
+                    info.download_url.as_deref().unwrap_or("none"),
+                    info.sha256_url.as_deref().unwrap_or("none")
                 );
                 std::process::exit(0);
             }
@@ -146,14 +182,17 @@ fn main() {
         return;
     }
     if is_uninstall {
-        // Ask any running tray-minimized instance to restore tweaks and exit cleanly first.
+        // Ask any running tray-minimized instance to restore tweaks and exit cleanly, waiting up to 5s.
         let slot = Slot::new("org.openghast.OpenGhast");
         if matches!(slot.claim("quit", |_| None), Claim::Running(_)) {
-            std::thread::sleep(std::time::Duration::from_millis(500));
+            install::wait_for_other_instances_exit(5000);
         }
         let _ = install::uninstall_from_pc(&state_dir);
         return;
     }
+
+    // Keep Add/Remove Programs DisplayVersion synced after in-app updates.
+    install::refresh_installed_display_version();
 
     fastframe_titlebar::init();
     fastframe_titlebar::set_enabled(true);
@@ -352,21 +391,35 @@ mod tests {
         assert!(item.config.network_power_saving);
         assert_eq!(item.config.mtu, 0);
 
-        // Also test direct user file path if present on disk
-        let real_path = std::path::Path::new(r"d:\Users\Administrator\Downloads\preset_for_hab.json");
-        if real_path.is_file() {
-            let real_imp = presets::import_presets_from_file(real_path)
-                .expect("real preset_for_hab.json must import cleanly");
-            assert_eq!(real_imp.len(), 1);
-            assert_eq!(real_imp[0].name, "Preset for Hab");
-            assert_eq!(real_imp[0].config.tuning, "highly restricted");
-            assert_eq!(real_imp[0].config.congestion_provider, "cubic");
-        }
-
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
+    fn default_settings_match_serde_defaults() {
+        let from_default = config::NetworkSettings::default();
+        let from_empty_json: config::NetworkSettings =
+            serde_json::from_str("{}").expect("empty json should deserialize");
+        assert_eq!(from_default, from_empty_json);
+    }
+
+    #[test]
+    fn native_com_shortcut_creates_valid_lnk() {
+        let tmp = std::env::temp_dir().join("openghast_com_lnk_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let lnk = tmp.join("OpenGhastTest.lnk");
+        let cur_exe = std::env::current_exe().unwrap();
+        let workdir = cur_exe.parent().unwrap();
+        install::create_shortcut_com(&lnk, &cur_exe, workdir)
+            .expect("COM IShellLinkW shortcut creation must succeed");
+        let bytes = std::fs::read(&lnk).expect("shortcut file must exist");
+        assert!(bytes.len() >= 76, "valid .lnk must have Shell Link header");
+        assert_eq!(&bytes[0..4], &[0x4C, 0x00, 0x00, 0x00]);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    #[ignore = "requires live HTTPS access to GitHub Releases"]
     fn updater_checks_github_release() {
         let info = install::check_github_update_against("1.0.0")
             .expect("GitHub releases/latest check should succeed over HTTPS");

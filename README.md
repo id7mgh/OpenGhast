@@ -31,11 +31,12 @@ I built OpenGhast after my experience as a paying user before the relaunch. The 
 
 ## Features
 
-- **100% Rust native binary:** Single lightweight `.exe` with zero WebView2 or PowerShell overhead.
-- **Full baseline rollback:** Saves your original Windows TCP/IP, QoS, service, and adapter values before changing anything, and restores them on Stop or Uninstall.
-- **Native Win32 engine:** Direct Registry, Windows Path MTU Discovery, TCP congestion control, BITS host priority, and process priority controls.
-- **Presets & config import:** Supports JSON and INI preset import/export plus local config migration.
-- **Installed or portable:** Installs cleanly into `C:\Program Files\OpenGhast` with shortcuts, startup, and an uninstaller, or runs in portable mode (`openghast-portable.txt`).
+- **100% Rust native binary:** Single lightweight `.exe` with zero WebView2, PowerShell, or WScript dependencies.
+- **Baseline rollback & live logs:** Captures original Windows TCP/IP, QoS, service, and NIC values before applying changes, logs every step in App Settings, and restores them on Stop or Uninstall.
+- **Native Win32 engine:** Direct Registry, Windows Path MTU Discovery, TCP congestion control, DSCP 46 QoS policies, BITS host priority, and process priority controls.
+- **Verified auto-updater:** Checks GitHub Releases and verifies `SHA256SUMS.txt` before updating.
+- **Presets & config import:** Supports JSON and legacy OpenGhast INI preset/config import and export.
+- **Installed or portable:** Installs cleanly into `C:\Program Files\OpenGhast` (or a custom folder) with native COM shortcuts, startup, and an uninstaller, or runs in portable mode (`openghast-portable.txt`).
 
 ## Build
 

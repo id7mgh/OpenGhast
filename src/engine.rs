@@ -89,6 +89,8 @@ pub struct RollbackSnapshot {
     pub schema_version: u32,
     pub nic_guid: Option<String>,
     pub nic_name: Option<String>,
+    #[serde(default)]
+    pub modified_nic_guids: Vec<String>,
     pub original_mtu: Option<u32>,
     #[serde(default)]
     pub mtu_changed: bool,
@@ -250,7 +252,7 @@ pub fn discover_primary_nic() -> Option<NicInfo> {
         ));
     }
 
-    candidates.sort_by(|a, b| b.0.cmp(&a.0));
+    candidates.sort_by_key(|a| std::cmp::Reverse(a.0));
     candidates.into_iter().next().map(|(_, nic)| nic)
 }
 
@@ -400,7 +402,7 @@ pub fn discover_max_path_mtu_detailed() -> Option<MtuProbeOutcome> {
     let mut last_rtt = reachable[0].2;
 
     let mut probe_df = |payload_len: usize| -> bool {
-        let attempts = reachable.len().min(3).max(2);
+        let attempts = reachable.len().clamp(2, 3);
         for attempt in 0..attempts {
             let (ip, label, _) = reachable[rr_idx % reachable.len()];
             rr_idx = rr_idx.wrapping_add(1);
@@ -571,8 +573,8 @@ fn restore_reg_snap(entry: &RegSnapEntry) {
         }
         return;
     }
-    if let Some(val) = &entry.value {
-        if let Ok((key, _)) = hklm.create_subkey(&entry.subkey) {
+    if let Some(val) = &entry.value
+        && let Ok((key, _)) = hklm.create_subkey(&entry.subkey) {
             match val {
                 RegSnapKind::Dword(d) => {
                     let _ = key.set_value(&entry.name, d);
@@ -582,19 +584,23 @@ fn restore_reg_snap(entry: &RegSnapEntry) {
                 }
             }
         }
-    }
 }
 
+/// Captures current TCP/IP global & supplemental netsh settings in a locale-tolerant way:
+/// matches English labels first, falls back to fixed-position parsing & safe Windows defaults
+/// on non-English Windows locales so `restore_netsh` always restores valid settings.
 pub fn capture_netsh_snapshot() -> NetshSnapshot {
     let mut snap = NetshSnapshot::default();
 
     let (_, global_out) = run_hidden("netsh", &["int", "tcp", "show", "global"]);
+    let mut kv_values: Vec<String> = Vec::new();
     for line in global_out.lines() {
         let Some((k, v)) = line.split_once(':') else {
             continue;
         };
         let key = k.trim().to_ascii_lowercase();
         let val = v.trim().to_ascii_lowercase();
+        kv_values.push(val.clone());
         if key.contains("auto-tuning") || key.contains("autotuning") {
             snap.autotuning = Some(normalize_netsh_token(&val, "normal"));
         } else if key.contains("receive-side scaling") || key == "rss" {
@@ -609,11 +615,44 @@ pub fn capture_netsh_snapshot() -> NetshSnapshot {
             snap.nonsack = Some(normalize_enabled_disabled(&val, "disabled"));
         } else if key.contains("direct cache access") || key.contains("(dca)") {
             snap.dca = Some(normalize_enabled_disabled(&val, "disabled"));
-        } else if key.contains("initial rto") {
-            if let Ok(n) = val.parse::<u32>() {
+        } else if key.contains("initial rto")
+            && let Ok(n) = val.parse::<u32>() {
                 snap.initialrto = Some(n.to_string());
             }
+    }
+
+    // Locale-independent fallback for numeric Initial RTO (typically 1000..=3000 ms) and defaults.
+    if snap.initialrto.is_none() {
+        if let Some(rto_val) = kv_values
+            .iter()
+            .filter_map(|v| v.split_whitespace().next()?.parse::<u32>().ok())
+            .find(|&n| (300..=10_000).contains(&n))
+        {
+            snap.initialrto = Some(rto_val.to_string());
+        } else {
+            snap.initialrto = Some("3000".to_owned());
         }
+    }
+    if snap.autotuning.is_none() {
+        snap.autotuning = Some("normal".to_owned());
+    }
+    if snap.rss.is_none() {
+        snap.rss = Some("enabled".to_owned());
+    }
+    if snap.rsc.is_none() {
+        snap.rsc = Some("enabled".to_owned());
+    }
+    if snap.timestamps.is_none() {
+        snap.timestamps = Some("disabled".to_owned());
+    }
+    if snap.ecn.is_none() {
+        snap.ecn = Some("disabled".to_owned());
+    }
+    if snap.nonsack.is_none() {
+        snap.nonsack = Some("disabled".to_owned());
+    }
+    if snap.dca.is_none() {
+        snap.dca = Some("disabled".to_owned());
     }
 
     let (_, heur_out) = run_hidden("netsh", &["int", "tcp", "show", "heuristics"]);
@@ -626,29 +665,45 @@ pub fn capture_netsh_snapshot() -> NetshSnapshot {
             }
         }
     }
+    if snap.heuristics.is_none() {
+        snap.heuristics = Some("enabled".to_owned());
+    }
 
     let (_, ip_out) = run_hidden("netsh", &["int", "ip", "show", "global"]);
     for line in ip_out.lines() {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.to_ascii_lowercase().contains("task offload") {
-                snap.taskoffload = Some(normalize_enabled_disabled(&v.trim().to_ascii_lowercase(), "enabled"));
+        if let Some((k, v)) = line.split_once(':')
+            && k.to_ascii_lowercase().contains("task offload") {
+                snap.taskoffload = Some(normalize_enabled_disabled(
+                    &v.trim().to_ascii_lowercase(),
+                    "enabled",
+                ));
                 break;
             }
-        }
+    }
+    if snap.taskoffload.is_none() {
+        snap.taskoffload = Some("enabled".to_owned());
     }
 
+    // Congestion provider names (cubic, ctcp, newreno, dctcp, ledbat, bbr2, default) are
+    // algorithm identifiers that remain untranslated across Windows locales.
     for tpl in ["internet", "datacenter", "compat"] {
         let arg = format!("template={tpl}");
         let (_, supp_out) = run_hidden("netsh", &["int", "tcp", "show", "supplemental", &arg]);
+        let mut found = None;
         for line in supp_out.lines() {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.to_ascii_lowercase().contains("congestion") {
-                    let prov = normalize_congestion(v.trim());
-                    snap.congestion.insert(tpl.to_owned(), prov.to_owned());
+            if let Some((_, v)) = line.split_once(':') {
+                let tok = v.trim().to_ascii_lowercase();
+                if matches!(
+                    tok.as_str(),
+                    "cubic" | "ctcp" | "newreno" | "ledbat" | "bbr2" | "default" | "none"
+                ) {
+                    found = Some(normalize_congestion(&tok).to_owned());
                     break;
                 }
             }
         }
+        snap.congestion
+            .insert(tpl.to_owned(), found.unwrap_or_else(|| "default".to_owned()));
     }
 
     snap
@@ -712,7 +767,9 @@ fn capture_baseline(nic: Option<&NicInfo>) -> RollbackSnapshot {
         reg_entries.push(read_reg_snap(DATA_COLLECTION_SUBKEY, name));
     }
 
+    let mut modified_nic_guids = Vec::new();
     if let Some(nic) = nic {
+        modified_nic_guids.push(nic.guid.clone());
         let iface_key = format!(r"{TCPIP_IFACES_SUBKEY}\{}", nic.guid);
         for name in ["TcpAckFrequency", "TcpDelAckTicks", "TCPNoDelay", "MTU"] {
             reg_entries.push(read_reg_snap(&iface_key, name));
@@ -734,9 +791,10 @@ fn capture_baseline(nic: Option<&NicInfo>) -> RollbackSnapshot {
     }
 
     RollbackSnapshot {
-        schema_version: 3,
+        schema_version: 4,
         nic_guid: nic.map(|n| n.guid.clone()),
         nic_name: nic.map(|n| n.friendly_name.clone()),
+        modified_nic_guids,
         original_mtu: nic.map(|n| n.mtu),
         mtu_changed: false,
         registry: reg_entries,
@@ -745,6 +803,35 @@ fn capture_baseline(nic: Option<&NicInfo>) -> RollbackSnapshot {
         adapter_restart_needed: false,
         bits_host_priority: None,
         services: Vec::new(),
+    }
+}
+
+fn ensure_nic_in_snapshot(snapshot: &mut RollbackSnapshot, nic: &NicInfo) {
+    if snapshot
+        .modified_nic_guids
+        .iter()
+        .any(|g| g.eq_ignore_ascii_case(&nic.guid))
+    {
+        return;
+    }
+    snapshot.modified_nic_guids.push(nic.guid.clone());
+    let iface_key = format!(r"{TCPIP_IFACES_SUBKEY}\{}", nic.guid);
+    for name in ["TcpAckFrequency", "TcpDelAckTicks", "TCPNoDelay", "MTU"] {
+        snapshot.registry.push(read_reg_snap(&iface_key, name));
+    }
+    if let Some(class_key) = &nic.class_subkey {
+        for name in [
+            "*EEE",
+            "*FlowControl",
+            "*GreenEthernet",
+            "*PowerSavingMode",
+            "*GigabitLite",
+            "EnableGreenEthernet",
+            "MIMOPowerSaveMode",
+            "PowerSavingMode",
+        ] {
+            snapshot.registry.push(read_reg_snap(class_key, name));
+        }
     }
 }
 
@@ -802,12 +889,9 @@ pub fn apply_optimizations(
         vec!["int", "tcp", "set", "global", "rsc=enabled"],
         vec!["int", "tcp", "set", "global", "nonsackrttresiliency=disabled"],
         vec!["int", "tcp", "set", "global", "dca=enabled"],
-        vec!["int", "tcp", "set", "global", "chimney=disabled"],
         vec!["int", "tcp", "set", "global", "initialrto=2000"],
         vec!["int", "tcp", "set", "heuristics", "disabled"],
-        vec!["interface", "isatap", "set", "state=disabled"],
         vec!["int", "ip", "set", "global", "taskoffload=enabled"],
-        vec!["int", "tcp", "set", "supplemental", "template=custom", "icw=10"],
     ] {
         let (rc, _) = run_hidden("netsh", &args);
         if rc == 0 {
@@ -876,16 +960,29 @@ pub fn apply_optimizations(
         applied += 1;
     }
 
-    // Core system, LanmanServer, Memory Management, and DataCollection tweaks
-    let _ = write_reg_dword(LANMAN_SERVER_SUBKEY, "Size", 3);
-    let _ = write_reg_dword(MEMORY_MGMT_SUBKEY, "DisablePagingExecutive", 1);
-    let _ = write_reg_dword(MEMORY_MGMT_SUBKEY, "LargeSystemCache", 0);
-    let _ = write_reg_dword(DATA_COLLECTION_SUBKEY, "AllowTelemetry", 0);
-    let _ = write_reg_dword(DATA_COLLECTION_SUBKEY, "DoNotShowFeedbackNotifications", 1);
-    applied += 5;
-    logs.push(format!(
-        "[OK] TCP/IP & System: profile={conn}, DefaultTTL={default_ttl}, LanmanSize=3, PagingExec=1"
-    ));
+    // Network buffer size (LanmanServer) + optional opt-in system/memory/telemetry tweaks
+    if write_reg_dword(LANMAN_SERVER_SUBKEY, "Size", 3).is_ok() {
+        applied += 1;
+    }
+    if settings.system_optimizations {
+        for (subkey, k, v) in [
+            (MEMORY_MGMT_SUBKEY, "DisablePagingExecutive", 1u32),
+            (MEMORY_MGMT_SUBKEY, "LargeSystemCache", 0),
+            (DATA_COLLECTION_SUBKEY, "AllowTelemetry", 0),
+            (DATA_COLLECTION_SUBKEY, "DoNotShowFeedbackNotifications", 1),
+        ] {
+            if write_reg_dword(subkey, k, v).is_ok() {
+                applied += 1;
+            }
+        }
+        logs.push(format!(
+            "[OK] TCP/IP & System: profile={conn}, DefaultTTL={default_ttl}, LanmanSize=3, SystemOpt=on"
+        ));
+    } else {
+        logs.push(format!(
+            "[OK] TCP/IP: profile={conn}, DefaultTTL={default_ttl}, LanmanSize=3"
+        ));
+    }
 
     // 4. Multimedia Network Priority & QoS Policy (pure registry)
     // 0 -> SystemResponsiveness=0 & NetworkThrottlingIndex=0xFFFFFFFF;
@@ -910,51 +1007,62 @@ pub fn apply_optimizations(
         format!("{} Mbps", (settings.responsiveness as u64) * 100)
     };
     logs.push(format!(
-        "[OK] QoS DSCP 63 (port 25565): {} policies ({qos_cap})",
+        "[OK] QoS DSCP 46 (port 25565): {} policies ({qos_cap})",
         snapshot.qos_policies_created.len()
     ));
 
     // 5. DNS Resolution Priority, DNS Cache & Flush (always applied) + Packet Optimization (BITS host priority)
-    let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "LocalPriority", 4);
-    let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "HostsPriority", 5);
-    let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "DnsPriority", 6);
-    let _ = write_reg_dword(SERVICE_PROVIDER_SUBKEY, "NetbtPriority", 7);
-    let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NegativeCacheTime", 0);
-    let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NegativeSOACacheTime", 0);
-    let _ = write_reg_dword(DNSCACHE_PARAMS_SUBKEY, "NetFailureCacheTime", 0);
+    for (subkey, k, v) in [
+        (SERVICE_PROVIDER_SUBKEY, "LocalPriority", 4u32),
+        (SERVICE_PROVIDER_SUBKEY, "HostsPriority", 5),
+        (SERVICE_PROVIDER_SUBKEY, "DnsPriority", 6),
+        (SERVICE_PROVIDER_SUBKEY, "NetbtPriority", 7),
+        (DNSCACHE_PARAMS_SUBKEY, "NegativeCacheTime", 0),
+        (DNSCACHE_PARAMS_SUBKEY, "NegativeSOACacheTime", 0),
+        (DNSCACHE_PARAMS_SUBKEY, "NetFailureCacheTime", 0),
+    ] {
+        if write_reg_dword(subkey, k, v).is_ok() {
+            applied += 1;
+        }
+    }
     let _ = run_hidden("ipconfig", &["/flushdns"]);
-    applied += 7;
     logs.push("[OK] DNS priority, negative cache=0, and DNS cache flushed".to_owned());
 
     if settings.smart_packets {
+        // Capture BITS service startup state before starting/modifying it, even if Low-Latency Mode is off.
+        if !snapshot
+            .services
+            .iter()
+            .any(|s| s.name.eq_ignore_ascii_case("BITS"))
+            && let Some(bits_svc) = capture_service_snap("BITS") {
+                snapshot.services.push(bits_svc);
+            }
         let (bits_snap, bits_msg) = boost_bits_service_host_priority();
-        if snapshot.bits_host_priority.is_none() {
-            if let Some(snap) = bits_snap {
+        if let Some(snap) = bits_snap {
+            if snapshot.bits_host_priority.is_none() {
                 snapshot.bits_host_priority = Some(snap);
             }
+            applied += 1;
         }
         logs.push(bits_msg);
-        applied += 1;
     } else {
         logs.push("[SKIP] BITS priority (Packet Optimization off)".to_owned());
     }
 
-    // 6. Competitive / Low-Latency compatibility services (keeps screenshare-checked services active)
+    // 6. Low-Latency Mode compatibility services (captures any services not yet in snapshot)
     if settings.competitive_mode {
-        let svc_snaps = ensure_compatibility_services(&snapshot.services);
-        if snapshot.services.is_empty() {
-            snapshot.services = svc_snaps;
-        }
+        let new_snaps = ensure_compatibility_services(&snapshot.services);
+        snapshot.services.extend(new_snaps);
         logs.push("[OK] Low-Latency Mode compatibility services verified".to_owned());
         applied += 1;
     }
 
     // 7. Per-NIC Interface Tweaks (Latency, Packets Delay, TCPNoDelay, Manual MTU)
-    // Auto MTU (0) uses Windows Path MTU Discovery (EnablePMTUDiscovery=1) automatically with zero extra checks.
     let discovered_mtu = None;
     let manual_mtu = (settings.mtu >= 576).then(|| settings.mtu.clamp(576, 1500));
 
     if let Some(nic) = &nic {
+        ensure_nic_in_snapshot(&mut snapshot, nic);
         let iface_key = format!(r"{TCPIP_IFACES_SUBKEY}\{}", nic.guid);
         let ack_freq = settings.latency.clamp(1, 255);
         write_reg_dword(&iface_key, "TcpAckFrequency", ack_freq)?;
@@ -996,8 +1104,7 @@ pub fn apply_optimizations(
         if settings.network_power_saving {
             let mut pwr_keys = Vec::new();
             if let Some(class_key) = &nic.class_subkey {
-                if nic.eee_supported {
-                    let _ = write_reg_sz(class_key, "*EEE", "0");
+                if nic.eee_supported && write_reg_sz(class_key, "*EEE", "0").is_ok() {
                     needs_restart = true;
                     applied += 1;
                     pwr_keys.push("*EEE");
@@ -1013,17 +1120,17 @@ pub fn apply_optimizations(
                 ] {
                     let cur = read_reg_snap(class_key, key_name);
                     if cur.existed {
-                        match cur.value {
+                        let ok = match cur.value {
                             Some(RegSnapKind::Dword(_)) => {
-                                let _ = write_reg_dword(class_key, key_name, 0);
+                                write_reg_dword(class_key, key_name, 0).is_ok()
                             }
-                            _ => {
-                                let _ = write_reg_sz(class_key, key_name, "0");
-                            }
+                            _ => write_reg_sz(class_key, key_name, "0").is_ok(),
+                        };
+                        if ok {
+                            needs_restart = true;
+                            applied += 1;
+                            pwr_keys.push(key_name);
                         }
-                        needs_restart = true;
-                        applied += 1;
-                        pwr_keys.push(key_name);
                     }
                 }
             }
@@ -1049,14 +1156,12 @@ pub fn apply_optimizations(
     }
 
     let mut adapter_restarted = false;
-    if needs_restart && allow_adapter_restart {
-        if let Some(nic) = &nic {
-            if !nic.is_virtual && restart_adapter_native(&nic.friendly_name) {
+    if needs_restart && allow_adapter_restart
+        && let Some(nic) = &nic
+            && !nic.is_virtual && restart_adapter_native(&nic.friendly_name) {
                 adapter_restarted = true;
                 logs.push(format!("[OK] Reconnected {} to apply changes", nic.friendly_name));
             }
-        }
-    }
 
     logs.push(format!("[DONE] Applied {applied} network tweaks."));
     Ok(ApplyOutcome {
@@ -1079,9 +1184,13 @@ pub fn stop_and_restore(state_dir: &Path, allow_adapter_restart: bool) -> Result
 
     let mut nic_to_restart: Option<String> = None;
 
+    let mut snapshot_restored = false;
     if snap_file.is_file() {
-        if let Ok(raw) = fs::read_to_string(&snap_file) {
-            if let Ok(snap) = serde_json::from_str::<RollbackSnapshot>(&raw) {
+        match fs::read_to_string(&snap_file)
+            .ok()
+            .and_then(|raw| serde_json::from_str::<RollbackSnapshot>(&raw).ok())
+        {
+            Some(snap) => {
                 for entry in &snap.registry {
                     restore_reg_snap(entry);
                     restored += 1;
@@ -1129,16 +1238,61 @@ pub fn stop_and_restore(state_dir: &Path, allow_adapter_restart: bool) -> Result
                         nic_to_restart = Some(name.clone());
                     }
                 }
+                snapshot_restored = true;
+                // Only remove the snapshot file after parsing and restoring succeeded.
+                let _ = fs::remove_file(&snap_file);
+            }
+            None => {
+                logs.push(
+                    "[WARN] Rollback snapshot unreadable; applying Windows default fallback."
+                        .to_owned(),
+                );
             }
         }
-        let _ = fs::remove_file(&snap_file);
-    } else {
-        // Fallback: restore clean Windows TCP/IP defaults
+    }
+
+    if !snapshot_restored {
+        // Fallback: restore clean Windows TCP/IP, multimedia, DNS, and primary NIC defaults.
         restore_windows_defaults_netsh();
         let _ = write_reg_dword(MM_PROFILE_SUBKEY, "NetworkThrottlingIndex", 10);
         let _ = write_reg_dword(MM_PROFILE_SUBKEY, "SystemResponsiveness", 20);
-        logs.push("[OK] Restored default Windows TCP/IP and multimedia settings".to_owned());
-        restored += 10;
+        let hklm = RegKey::predef(HKEY_LOCAL_MACHINE);
+        if let Ok(k) = hklm.open_subkey_with_flags(TCPIP_PARAMS_SUBKEY, KEY_SET_VALUE) {
+            for name in [
+                "Tcp1323Opts",
+                "SackOpts",
+                "MaxUserPort",
+                "TcpTimedWaitDelay",
+                "EnablePMTUBHDetect",
+                "EnableICMPRedirect",
+                "KeepAliveTime",
+                "KeepAliveInterval",
+                "DefaultTTL",
+                "GlobalMaxTcpWindowSize",
+                "TcpWindowSize",
+                "TcpMaxConnectRetransmissions",
+            ] {
+                let _ = k.delete_value(name);
+            }
+        }
+        if let Ok(k) = hklm.open_subkey_with_flags(PSCHED_SUBKEY, KEY_SET_VALUE) {
+            let _ = k.delete_value("NonBestEffortLimit");
+        }
+        if let Ok(k) = hklm.open_subkey_with_flags(DNSCACHE_PARAMS_SUBKEY, KEY_SET_VALUE) {
+            for name in ["NegativeCacheTime", "NegativeSOACacheTime", "NetFailureCacheTime"] {
+                let _ = k.delete_value(name);
+            }
+        }
+        if let Some(nic) = discover_primary_nic() {
+            let iface_key = format!(r"{TCPIP_IFACES_SUBKEY}\{}", nic.guid);
+            if let Ok(k) = hklm.open_subkey_with_flags(&iface_key, KEY_SET_VALUE) {
+                for name in ["TcpAckFrequency", "TcpDelAckTicks", "TCPNoDelay"] {
+                    let _ = k.delete_value(name);
+                }
+            }
+        }
+        logs.push("[OK] Restored default Windows TCP/IP, multimedia, and NIC settings".to_owned());
+        restored += 14;
     }
 
     remove_minecraft_qos_policies();
@@ -1147,13 +1301,11 @@ pub fn stop_and_restore(state_dir: &Path, allow_adapter_restart: bool) -> Result
     logs.push("[OK] Removed QoS policies, reset process priority, flushed DNS".to_owned());
     restored += 2;
 
-    if allow_adapter_restart {
-        if let Some(name) = nic_to_restart {
-            if restart_adapter_native(&name) {
+    if allow_adapter_restart
+        && let Some(name) = nic_to_restart
+            && restart_adapter_native(&name) {
                 logs.push(format!("[OK] Reconnected {name} to finalize restore"));
             }
-        }
-    }
 
     logs.push("[DONE] Network tweaks stopped and restored.".to_owned());
     Ok(StopOutcome { restored, logs })
@@ -1255,7 +1407,7 @@ fn apply_minecraft_qos_policies(settings: &NetworkSettings) -> Vec<String> {
             let _ = key.set_value("Remote Port", &"25565");
             let _ = key.set_value("Remote IP", &"*");
             let _ = key.set_value("Remote IP Prefix Length", &"*");
-            let _ = key.set_value("DSCP Value", &"63");
+            let _ = key.set_value("DSCP Value", &"46");
             let _ = key.set_value("Throttle Rate", &throttle_bytes_per_sec);
             created.push(name.to_owned());
         }
@@ -1426,22 +1578,20 @@ fn boost_bits_service_host_priority() -> (Option<ProcessPrioritySnap>, String) {
     };
     if !running || pid == 0 {
         // If BITS is Disabled (Start=4), switch to demand so it can start cleanly.
-        if let Some(snap) = capture_service_snap("BITS") {
-            if snap.start_type == 4 {
+        if let Some(snap) = capture_service_snap("BITS")
+            && snap.start_type == 4 {
                 let _ = run_hidden("sc.exe", &["config", "BITS", "start=", "demand"]);
             }
-        }
         let _ = run_hidden("sc.exe", &["start", "BITS"]);
         let mut started = false;
         for _ in 0..16 {
             std::thread::sleep(std::time::Duration::from_millis(150));
-            if let Some((new_pid, now_running)) = query_service_pid_and_running("BITS") {
-                if now_running && new_pid != 0 {
+            if let Some((new_pid, now_running)) = query_service_pid_and_running("BITS")
+                && now_running && new_pid != 0 {
                     pid = new_pid;
                     started = true;
                     break;
                 }
-            }
         }
         if !started {
             return (
@@ -1538,8 +1688,8 @@ fn capture_service_snap(name: &str) -> Option<ServiceSnapEntry> {
     })
 }
 
-/// Ensures Windows compatibility services stay enabled/running when Competitive / Low-Latency Mode is ON,
-/// matching Ghast's observed Run behavior, while capturing original StartType & State for exact Stop restore.
+/// Ensures selected Windows compatibility services stay enabled while Low-Latency Mode is active,
+/// capturing original StartType & State for exact Stop restore.
 fn ensure_compatibility_services(existing: &[ServiceSnapEntry]) -> Vec<ServiceSnapEntry> {
     let targets: [(&str, &str, bool); 8] = [
         ("DiagTrack", "auto", true),
@@ -1554,17 +1704,18 @@ fn ensure_compatibility_services(existing: &[ServiceSnapEntry]) -> Vec<ServiceSn
 
     let mut captured = Vec::new();
     for (svc, desired_start, should_start) in targets {
-        if existing.is_empty() {
-            if let Some(snap) = capture_service_snap(svc) {
+        let already_captured = existing
+            .iter()
+            .any(|e| e.name.eq_ignore_ascii_case(svc));
+        if !already_captured
+            && let Some(snap) = capture_service_snap(svc) {
                 captured.push(snap);
             }
-        }
         let _ = run_hidden("sc.exe", &["config", svc, "start=", desired_start]);
-        if should_start {
-            if !query_service_pid_and_running(svc).is_some_and(|(_, r)| r) {
+        if should_start
+            && !query_service_pid_and_running(svc).is_some_and(|(_, r)| r) {
                 let _ = run_hidden("sc.exe", &["start", svc]);
             }
-        }
     }
     captured
 }

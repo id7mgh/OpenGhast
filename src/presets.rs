@@ -31,6 +31,7 @@ pub fn default_presets() -> Vec<Preset> {
                 congestion_provider: "newreno".to_owned(),
                 ghast_priority_mode: true,
                 network_power_saving: true,
+                system_optimizations: false,
             },
         },
         Preset {
@@ -50,6 +51,7 @@ pub fn default_presets() -> Vec<Preset> {
                 congestion_provider: "default".to_owned(),
                 ghast_priority_mode: true,
                 network_power_saving: true,
+                system_optimizations: false,
             },
         },
         Preset {
@@ -69,6 +71,7 @@ pub fn default_presets() -> Vec<Preset> {
                 congestion_provider: "cubic".to_owned(),
                 ghast_priority_mode: true,
                 network_power_saving: true,
+                system_optimizations: false,
             },
         },
     ]
@@ -76,16 +79,14 @@ pub fn default_presets() -> Vec<Preset> {
 
 pub fn load_presets(config_dir: &Path) -> Vec<Preset> {
     let path = config_dir.join("presets.json");
-    if let Ok(raw) = fs::read_to_string(&path) {
-        if let Ok(mut list) = serde_json::from_str::<Vec<Preset>>(&raw) {
-            if !list.is_empty() {
+    if let Ok(raw) = fs::read_to_string(&path)
+        && let Ok(mut list) = serde_json::from_str::<Vec<Preset>>(&raw)
+            && !list.is_empty() {
                 for p in &mut list {
                     p.config.normalize();
                 }
                 return list;
             }
-        }
-    }
     let defs = default_presets();
     let _ = save_presets(config_dir, &defs);
     defs
@@ -125,7 +126,7 @@ pub fn new_preset_id() -> u64 {
     }
 }
 
-/// Imports a Ghast JSON array (`[Preset]`), single Ghast JSON object (`Preset`),
+/// Imports a JSON array (`[Preset]`), single JSON object (`Preset`),
 /// raw `NetworkSettings` JSON, or a legacy OpenGhast `.ini` preset file.
 pub fn import_presets_from_file(path: &Path) -> Result<Vec<Preset>, String> {
     let ext = path
@@ -155,12 +156,11 @@ pub fn import_presets_from_file(path: &Path) -> Result<Vec<Preset>, String> {
         if arr.is_empty() {
             return Err("JSON file contains an empty preset list.".to_owned());
         }
-        let base_id = new_preset_id();
         for (i, p) in arr.iter_mut().enumerate() {
             if p.name.trim().is_empty() {
                 p.name = format!("Imported {}", i + 1);
             }
-            p.id = base_id + i as u64;
+            p.id = new_preset_id();
             p.config.normalize();
         }
         return Ok(arr);
@@ -193,7 +193,7 @@ pub fn import_presets_from_file(path: &Path) -> Result<Vec<Preset>, String> {
         }]);
     }
 
-    Err("Unsupported preset format. Select a Ghast JSON or OpenGhast INI file.".to_owned())
+    Err("Unsupported preset format. Select a JSON or OpenGhast INI file.".to_owned())
 }
 
 pub fn export_presets_to_file(path: &Path, presets: &[Preset]) -> Result<(), String> {

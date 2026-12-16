@@ -1,4 +1,4 @@
-use crate::config::{APP_VERSION, AppConfig, NetworkSettings, import_ghast_dpapi_config};
+use crate::config::{APP_VERSION, AppConfig, NetworkSettings};
 use crate::engine::{self, ApplyOutcome, MtuProbeOutcome, NicInfo, StopOutcome};
 use crate::icons::{self, UiIcon};
 use crate::install::{self, UpdateCheckResult};
@@ -18,6 +18,7 @@ use std::time::Instant;
 
 const LOOK_NAMES: [&str; 4] = ["Default", "Studio", "Shadcn", "Signal"];
 const REPO_URL: &str = "https://github.com/id7mgh/OpenGhast";
+const THIRD_PARTY_NOTICES: &str = include_str!("../THIRD_PARTY_NOTICES.md");
 const HEADER_HEIGHT: f32 = 52.0;
 const TAB_ANIM_SECS: f32 = 0.24;
 
@@ -28,6 +29,7 @@ enum WorkerMsg {
         result: Result<StopOutcome, String>,
         quit_after: bool,
     },
+    Uninstalled(Result<(), String>),
     MtuDetected(Option<MtuProbeOutcome>),
     UpdateChecked {
         result: Result<UpdateCheckResult, String>,
@@ -103,6 +105,7 @@ pub struct OpenGhastApp {
     // Confirmation modals
     show_disclaimer: bool,
     show_first_run_install: bool,
+    show_licenses: bool,
     install_dir_input: String,
     install_desktop_shortcut: bool,
     confirm_adapter_restart: Option<PendingAction>,
@@ -138,6 +141,7 @@ pub struct OpenGhastApp {
 }
 
 impl OpenGhastApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         config_dir: PathBuf,
         state_dir: PathBuf,
@@ -241,6 +245,7 @@ impl OpenGhastApp {
             rename_preset_buf: String::new(),
             show_disclaimer,
             show_first_run_install,
+            show_licenses: false,
             install_dir_input,
             install_desktop_shortcut: true,
             confirm_adapter_restart: None,
@@ -331,12 +336,20 @@ impl OpenGhastApp {
         self.theme_dirty = false;
     }
 
-    fn save_cfg(&self) {
-        let _ = self.cfg.save(&self.config_dir);
+    fn save_cfg(&mut self) {
+        if let Err(err) = self.cfg.save(&self.config_dir) {
+            let msg = format!("Could not save config.json: {err}");
+            self.push_log(format!("[ERR] {msg}"));
+            self.status_notice = Some((true, msg));
+        }
     }
 
-    fn save_presets(&self) {
-        let _ = presets::save_presets(&self.config_dir, &self.presets);
+    fn save_presets(&mut self) {
+        if let Err(err) = presets::save_presets(&self.config_dir, &self.presets) {
+            let msg = format!("Could not save presets.json: {err}");
+            self.push_log(format!("[ERR] {msg}"));
+            self.status_notice = Some((true, msg));
+        }
     }
 
     fn sync_tray_presence(&mut self) {
@@ -459,17 +472,34 @@ impl OpenGhastApp {
         });
     }
 
-    fn spawn_download_update(&mut self, url: String) {
+    fn spawn_uninstall(&mut self) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        self.busy_label = "Uninstalling...".to_owned();
+        self.status_notice = Some((false, "Uninstalling OpenGhast...".to_owned()));
+        let state_dir = self.state_dir.clone();
+        let tx = self.tx.clone();
+        let waker = self.waker.clone();
+        std::thread::spawn(move || {
+            let res = install::uninstall_from_pc(&state_dir);
+            let _ = tx.send(WorkerMsg::Uninstalled(res));
+            waker.wake();
+        });
+    }
+
+    fn spawn_download_update(&mut self, url: String, sha256_url: Option<String>) {
         if self.busy {
             return;
         }
         self.busy = true;
         self.busy_label = "Downloading update...".to_owned();
-        self.status_notice = Some((false, "Downloading latest OpenGhast...".to_owned()));
+        self.status_notice = Some((false, "Downloading and verifying update...".to_owned()));
         let tx = self.tx.clone();
         let waker = self.waker.clone();
         std::thread::spawn(move || {
-            let res = install::download_and_install_update(&url);
+            let res = install::download_and_install_update(&url, sha256_url.as_deref());
             let _ = tx.send(WorkerMsg::UpdateDownloaded(res));
             waker.wake();
         });
@@ -485,13 +515,11 @@ impl OpenGhastApp {
 
         if self.remote_quit_flag.swap(false, Ordering::SeqCst) {
             if self.cfg.running {
-                let _ = engine::stop_and_restore(&self.state_dir, false);
-                self.cfg.running = false;
-                self.cfg.last_run_settings = None;
-                self.save_cfg();
+                self.spawn_stop(false, true);
+            } else {
+                self.quit_requested = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
-            self.quit_requested = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             return;
         }
 
@@ -591,6 +619,19 @@ impl OpenGhastApp {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                     }
                 }
+                WorkerMsg::Uninstalled(res) => match res {
+                    Ok(()) => {
+                        self.installed_on_pc = false;
+                        self.cfg.running = false;
+                        self.cfg.last_run_settings = None;
+                        self.quit_requested = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(err) => {
+                        self.push_log(format!("[ERR] Uninstall failed: {err}"));
+                        self.status_notice = Some((true, err));
+                    }
+                },
                 WorkerMsg::MtuDetected(outcome) => {
                     self.detected_mtu = outcome.clone();
                     match outcome {
@@ -1004,8 +1045,8 @@ impl OpenGhastApp {
                         self.status_notice_last = Some(msg.clone());
                         self.status_notice_at = Some(Instant::now());
                     }
-                    if !self.busy {
-                        if let Some(at) = self.status_notice_at {
+                    if !self.busy
+                        && let Some(at) = self.status_notice_at {
                             if at.elapsed().as_secs_f32() >= 5.0 {
                                 self.status_notice = None;
                                 self.status_notice_last = None;
@@ -1015,7 +1056,6 @@ impl OpenGhastApp {
                                     .request_repaint_after(std::time::Duration::from_millis(250));
                             }
                         }
-                    }
                 } else {
                     self.status_notice_last = None;
                     self.status_notice_at = None;
@@ -1060,8 +1100,8 @@ impl OpenGhastApp {
                         self.request_start(PendingAction::Start);
                     }
 
-                    if let Some(info) = self.update_info.clone() {
-                        if info.update_available {
+                    if let Some(info) = self.update_info.clone()
+                        && info.update_available {
                             ui.add_space(8.0);
                             let upd_lbl = format!("Update v{}", info.latest_version);
                             if ui
@@ -1069,13 +1109,12 @@ impl OpenGhastApp {
                                 .clicked()
                             {
                                 if let Some(dl) = info.download_url {
-                                    self.spawn_download_update(dl);
+                                    self.spawn_download_update(dl, info.sha256_url);
                                 } else {
                                     install::open_url_in_browser(&info.release_url);
                                 }
                             }
                         }
-                    }
                 });
             });
         });
@@ -1251,7 +1290,10 @@ impl OpenGhastApp {
                         egui::RichText::new("Stable Connection")
                             .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
                     );
-                    Self::info_icon(ui, "Enables ECN, RSC, and 2000ms Initial RTO for stable lines.");
+                    Self::info_icon(
+                        ui,
+                        "Toggles Windows TCP Explicit Congestion Notification (ECN) for stable links.",
+                    );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
                             .add(Toggle::without_label(
@@ -1272,7 +1314,7 @@ impl OpenGhastApp {
                     );
                     Self::info_icon(
                         ui,
-                        "Keeps required Windows compatibility services active while optimizations are running.",
+                        "Keeps Windows compatibility services (DiagTrack, SysMain, DPS, DusmSvc, WSearch, PcaSvc, Appinfo, BITS) active while running.",
                     );
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -1396,8 +1438,8 @@ impl OpenGhastApp {
                                 self.new_preset_name.clear();
                                 self.show_create_preset = true;
                             }
-                            if ui.add(Button::new("Import").small()).clicked() {
-                                if let Some(path) = rfd::FileDialog::new()
+                            if ui.add(Button::new("Import").small()).clicked()
+                                && let Some(path) = rfd::FileDialog::new()
                                     .add_filter("Preset JSON or INI", &["json", "ini"])
                                     .pick_file()
                                 {
@@ -1414,7 +1456,6 @@ impl OpenGhastApp {
                                         Err(err) => self.status_notice = Some((true, err)),
                                     }
                                 }
-                            }
                             if ui.add(Button::new("Select").small()).clicked() {
                                 self.select_mode = true;
                                 self.selected_presets.clear();
@@ -1660,26 +1701,26 @@ impl OpenGhastApp {
                                 if self.mtu_input.len() > 4 {
                                     self.mtu_input.truncate(4);
                                 }
-                                if let Ok(v) = self.mtu_input.parse::<u32>() {
-                                    if (576..=1500).contains(&v) {
+                                if let Ok(v) = self.mtu_input.parse::<u32>()
+                                    && (576..=1500).contains(&v) {
                                         self.cfg.settings.mtu = v;
                                         self.cfg.manual_mtu_value = v;
                                         changed = true;
                                     }
-                                }
                             }
-                            let enter = inp.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                            if inp.lost_focus() || enter {
+                            if inp.lost_focus() {
                                 let clamped = self
                                     .mtu_input
                                     .parse::<u32>()
                                     .unwrap_or(self.cfg.settings.mtu)
                                     .clamp(576, 1500);
+                                let prev = self.cfg.settings.mtu;
                                 self.cfg.settings.mtu = clamped;
                                 self.cfg.manual_mtu_value = clamped;
                                 self.mtu_input = clamped.to_string();
-                                changed = true;
+                                if clamped != prev {
+                                    changed = true;
+                                }
                             }
                             ui.add_space(4.0);
                             if ui
@@ -1834,6 +1875,28 @@ impl OpenGhastApp {
                         if ui
                             .add(Toggle::without_label(
                                 &mut self.cfg.settings.network_power_saving,
+                            ))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    });
+                });
+
+                // Optional System Optimizations (off by default)
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("System Optimizations")
+                            .font(fastframe_fonts::Weight::Medium.font_id(14.0)),
+                    );
+                    Self::info_icon(
+                        ui,
+                        "Optional: adjusts Windows memory paging/cache and disables telemetry/feedback notifications while running.",
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(Toggle::without_label(
+                                &mut self.cfg.settings.system_optimizations,
                             ))
                             .changed()
                         {
@@ -2079,29 +2142,47 @@ impl OpenGhastApp {
                         GroupBox::new().title("Config & Reset").show(ui, |ui| {
                             ui.spacing_mut().item_spacing.y = 10.0;
                             ui.horizontal(|ui| {
-                                ui.label("Import Local Config");
+                                ui.label("Import Config File");
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        if ui.add(Button::new("Import").small()).clicked() {
-                                            match import_ghast_dpapi_config() {
-                                                Ok(imported) => {
-                                                    self.cfg.settings = imported;
-                                                    if self.cfg.settings.mtu >= 576 {
-                                                        self.cfg.manual_mtu_value =
-                                                            self.cfg.settings.mtu;
-                                                        self.mtu_input =
-                                                            self.cfg.settings.mtu.to_string();
+                                        if ui.add(Button::new("Import").small()).clicked()
+                                            && let Some(path) = rfd::FileDialog::new()
+                                                .add_filter("Config / Preset", &["json", "ini"])
+                                                .pick_file()
+                                            {
+                                                match presets::import_presets_from_file(&path) {
+                                                    Ok(mut list) if !list.is_empty() => {
+                                                        let imported = list.remove(0).config;
+                                                        self.cfg.settings = imported;
+                                                        if self.cfg.settings.mtu >= 576 {
+                                                            self.cfg.manual_mtu_value =
+                                                                self.cfg.settings.mtu;
+                                                            self.mtu_input =
+                                                                self.cfg.settings.mtu.to_string();
+                                                        }
+                                                        self.save_cfg();
+                                                        self.push_log(format!(
+                                                            "[OK] Imported config from {}",
+                                                            path.display()
+                                                        ));
+                                                        self.status_notice = Some((
+                                                            false,
+                                                            "Imported config file.".to_owned(),
+                                                        ));
                                                     }
-                                                    self.save_cfg();
-                                                    self.status_notice = Some((
-                                                        false,
-                                                        "Imported existing config.".to_owned(),
-                                                    ));
+                                                    Ok(_) => {
+                                                        self.status_notice = Some((
+                                                            true,
+                                                            "File did not contain any settings."
+                                                                .to_owned(),
+                                                        ));
+                                                    }
+                                                    Err(err) => {
+                                                        self.status_notice = Some((true, err));
+                                                    }
                                                 }
-                                                Err(err) => self.status_notice = Some((true, err)),
                                             }
-                                        }
                                     },
                                 );
                             });
@@ -2148,12 +2229,7 @@ impl OpenGhastApp {
                                                 )
                                                 .clicked()
                                             {
-                                                let _ = install::uninstall_from_pc(&self.state_dir);
-                                                self.installed_on_pc = false;
-                                                self.quit_requested = true;
-                                                ui.ctx().send_viewport_cmd(
-                                                    egui::ViewportCommand::Close,
-                                                );
+                                                self.spawn_uninstall();
                                             }
                                         } else {
                                             if ui.add(Button::primary("Install").small()).clicked()
@@ -2223,6 +2299,9 @@ impl OpenGhastApp {
                                         install::open_url_in_browser(REPO_URL);
                                     }
                                 }
+                                if ui.add(Button::ghost("Licenses").small()).clicked() {
+                                    self.show_licenses = true;
+                                }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
@@ -2235,8 +2314,8 @@ impl OpenGhastApp {
                                         {
                                             self.spawn_update_check();
                                         }
-                                        if let Some(info) = self.update_info.clone() {
-                                            if info.update_available {
+                                        if let Some(info) = self.update_info.clone()
+                                            && info.update_available {
                                                 if let Some(dl) = info.download_url {
                                                     if ui
                                                         .add_enabled(
@@ -2245,7 +2324,10 @@ impl OpenGhastApp {
                                                         )
                                                         .clicked()
                                                     {
-                                                        self.spawn_download_update(dl);
+                                                        self.spawn_download_update(
+                                                            dl,
+                                                            info.sha256_url,
+                                                        );
                                                     }
                                                 } else if ui
                                                     .add(Button::primary("Open Release").small())
@@ -2254,7 +2336,6 @@ impl OpenGhastApp {
                                                     install::open_url_in_browser(&info.release_url);
                                                 }
                                             }
-                                        }
                                     },
                                 );
                             });
@@ -2378,13 +2459,13 @@ impl OpenGhastApp {
                         ui.spacing_mut().item_spacing.y = 3.0;
                         ui.label(
                             egui::RichText::new(
-                                "2. An automatic restore backup is generated before any changes.",
+                                "2. OpenGhast modifies Windows TCP/IP, QoS, NIC registry keys, and optional services.",
                             )
                             .font(fastframe_fonts::Weight::Medium.font_id(13.5)),
                         );
                         ui.label(
                             egui::RichText::new(
-                                "You can click Stop at any time to revert your network settings.",
+                                "A baseline snapshot is saved before changes so Stop can restore your previous settings.",
                             )
                             .size(12.5)
                             .color(t.muted_foreground),
@@ -2534,10 +2615,7 @@ impl OpenGhastApp {
                     }
                 }
                 "uninstall" => {
-                    let _ = install::uninstall_from_pc(&self.state_dir);
-                    self.installed_on_pc = false;
-                    self.quit_requested = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    self.spawn_uninstall();
                 }
                 "portable" => match install::enable_portable_here() {
                     Ok(_) => {
@@ -2580,11 +2658,11 @@ impl OpenGhastApp {
                 ui.add(Input::new(&mut self.new_preset_name).placeholder("Preset Name"));
             });
         if create_ok {
-            let name = self.new_preset_name.trim();
+            let name = self.new_preset_name.trim().to_owned();
             if !name.is_empty() {
                 self.presets.push(Preset {
                     id: presets::new_preset_id(),
-                    name: name.to_owned(),
+                    name: name.clone(),
                     config: self.cfg.settings.clone(),
                 });
                 self.save_presets();
@@ -2676,7 +2754,34 @@ impl OpenGhastApp {
             self.spawn_stop(true, false);
         }
 
+        // Embedded Open-Source Licenses modal
+        if self.show_licenses {
+            let t = tokens(ctx);
+            Dialog::new("licenses_dlg")
+                .title("Open-Source Licenses")
+                .description("Third-party libraries, fonts, and icons bundled with OpenGhast.")
+                .footer(|ui| {
+                    if ui.add(Button::primary("Close")).clicked() {
+                        ui.close();
+                    }
+                })
+                .show(ctx, &mut self.show_licenses, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("og_licenses_scroll")
+                        .max_height(300.0)
+                        .show(ui, |ui| {
+                            ui.set_width(420.0);
+                            ui.label(
+                                egui::RichText::new(THIRD_PARTY_NOTICES)
+                                    .font(egui::FontId::monospace(11.0))
+                                    .color(t.muted_foreground),
+                            );
+                        });
+                });
+        }
+
         if self.show_first_run_install
+            || self.show_licenses
             || self.show_create_preset
             || self.rename_preset_id.is_some()
             || self.confirm_adapter_restart.is_some()
